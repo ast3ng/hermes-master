@@ -41,5 +41,17 @@ class HermesNavStateTest {
             HermesBackStackController.currentRoute(backStack),
         )
         assertFalse(HermesBackStackController.popBack(backStack))
+
+        HermesBackStackController.openWorkspaceFiles(backStack, "/workspace/hermes-master", "inbox-cron-nightly")
+        assertEquals(
+            HermesRoute.WorkspaceFiles("/workspace/hermes-master", "inbox-cron-nightly"),
+            HermesBackStackController.currentRoute(backStack),
+        )
+        assertFalse(HermesBackStackController.showPrimaryNavigation(backStack))
+        assertTrue(HermesBackStackController.popBack(backStack))
+        assertEquals(
+            HermesRoute.Chat("inbox-cron-nightly"),
+            HermesBackStackController.currentRoute(backStack),
+        )
     }
 }

@@ -378,6 +378,38 @@
     <string name="attach_remote_unavailable">无法加载图片预览</string>
     <string name="attach_error_max_count">单条消息最多可添加 %1$d 个附件。</string>
     <string name="attach_error_read_failed">无法读取附件“%1$s”。</string>
+    <string name="attach_download_a11y">下载 %1$s</string>
+    <string name="attach_save_downloads">保存到下载目录</string>
+    <string name="attach_share_action">分享 / 用其他应用打开</string>
+    <string name="attach_saved_notice">已保存 %1$s 到系统下载目录。</string>
+    <string name="attach_download_failed">下载“%1$s”失败。</string>
+
+    <!-- Workspace Files Browser -->
+    <string name="nav_workspace_files">工作目录文件</string>
+    <string name="files_title">工作目录文件</string>
+    <string name="files_switch_workspace">切换工作区</string>
+    <string name="files_refresh">刷新目录</string>
+    <string name="files_navigate_up">返回上级目录</string>
+    <string name="files_toggle_hidden">显示隐藏文件</string>
+    <string name="files_search_hint">按文件名筛选…</string>
+    <string name="files_empty_title">目录为空</string>
+    <string name="files_empty_body">当前目录下没有匹配筛选条件的文件或文件夹。</string>
+    <string name="files_preview_placeholder_title">选择一个文件进行查看</string>
+    <string name="files_preview_placeholder_body">点击左侧的代码、Markdown、文本、图片或二进制文件，即可在线预览或下载到本地。</string>
+    <string name="files_preview_markdown_rendered">渲染预览</string>
+    <string name="files_preview_markdown_source">源码</string>
+    <string name="files_preview_truncated">当前仅显示预览前段（完整大小 %1$s，可点击下载获取完整文件）。</string>
+    <string name="files_binary_title">二进制或非文本文件</string>
+    <string name="files_binary_body">可保存到系统下载目录，或调用设备上的其他应用打开。</string>
+    <string name="files_copy_content">复制内容</string>
+    <string name="files_copied_notice">已复制 %1$s 内容到剪贴板。</string>
+    <string name="files_workspaces_sheet_title">切换工作区与目录</string>
+    <string name="files_shortcut_session">当前会话工作目录</string>
+    <string name="files_shortcut_default">网关默认目录</string>
+    <string name="files_shortcut_project">项目目录</string>
+    <string name="files_shortcut_repo">代码仓库（%1$d 个会话）</string>
+    <string name="files_shortcut_home">主机主目录</string>
+    <string name="files_open_terminal_files">查看终端所在目录文件</string>
 
     <!-- Native Notifications -->
     <string name="notify_channel_approvals_name">特权操作审批</string>

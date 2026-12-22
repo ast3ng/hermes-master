@@ -3,6 +3,7 @@ package moe.okay.hermes_master.core.designsystem.icon
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.MenuOpen
@@ -10,6 +11,7 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -26,11 +28,14 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Image
@@ -62,6 +67,7 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Sync
@@ -70,6 +76,8 @@ import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -87,7 +95,15 @@ object HermesIcons {
     val Image: ImageVector = Icons.Rounded.Image
     val PictureAsPdf: ImageVector = Icons.Rounded.PictureAsPdf
     val AudioFile: ImageVector = Icons.Rounded.AudioFile
+    val VideoFile: ImageVector = Icons.Rounded.VideoFile
     val FolderZip: ImageVector = Icons.Rounded.FolderZip
+    val Folder: ImageVector = Icons.Rounded.Folder
+    val FolderOpen: ImageVector = Icons.Rounded.FolderOpen
+    val InsertDriveFile: ImageVector = Icons.AutoMirrored.Rounded.InsertDriveFile
+    val Download: ImageVector = Icons.Rounded.Download
+    val Share: ImageVector = Icons.Rounded.Share
+    val ArrowUpward: ImageVector = Icons.Rounded.ArrowUpward
+    val Visibility: ImageVector = Icons.Rounded.Visibility
     val Inspect: ImageVector = Icons.Rounded.Tune
 
     val Chat: ImageVector = Icons.AutoMirrored.Rounded.Chat

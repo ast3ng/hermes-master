@@ -84,6 +84,8 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.window.core.layout.WindowSizeClass
@@ -105,14 +107,19 @@ import moe.okay.hermes_master.core.designsystem.icon.HermesIcons
 import moe.okay.hermes_master.core.designsystem.theme.HermesTheme
 import moe.okay.hermes_master.core.model.ApprovalMode
 import moe.okay.hermes_master.core.model.ApprovalStatus
+import moe.okay.hermes_master.core.model.AttachmentKind
 import moe.okay.hermes_master.core.model.ChatAttachment
 import moe.okay.hermes_master.core.model.ChatMessage
 import moe.okay.hermes_master.core.model.ChatRole
 import moe.okay.hermes_master.core.model.ComposerAttachment
 import moe.okay.hermes_master.core.model.ConnectionState
+import moe.okay.hermes_master.core.model.DownloadedFilePayload
 import moe.okay.hermes_master.core.model.MessageStatus
 import moe.okay.hermes_master.core.model.OutgoingAttachmentPayload
+import moe.okay.hermes_master.core.model.WorkspaceFileTextPreview
+import moe.okay.hermes_master.core.model.isPreviewableTextAttachment
 import moe.okay.hermes_master.core.storage.AttachmentReader
+import moe.okay.hermes_master.core.storage.AttachmentSaver
 import moe.okay.hermes_master.feature.chat.components.ApprovalInspectorPane
 import moe.okay.hermes_master.feature.chat.components.ApprovalPolicyPanel
 import moe.okay.hermes_master.feature.chat.components.ChatComposerBar
@@ -123,6 +130,8 @@ import moe.okay.hermes_master.feature.chat.components.NodeSwitcherSection
 import moe.okay.hermes_master.feature.chat.components.SessionListPane
 import moe.okay.hermes_master.feature.chat.components.ThinkingSectionCard
 import moe.okay.hermes_master.feature.chat.components.ToolCallStepCard
+import moe.okay.hermes_master.feature.files.WorkspaceFilePreviewCard
+import moe.okay.hermes_master.feature.files.WorkspaceFilePreviewState
 import moe.okay.hermes_master.hermesViewModelFactory
 
 @Composable
@@ -131,6 +140,7 @@ fun ChatRoute(
     initialSessionId: String?,
     onOpenSettings: () -> Unit,
     onOpenDiagnostics: (String?) -> Unit,
+    onOpenWorkspaceFiles: (String?, String?) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val chatViewModel: ChatViewModel = viewModel(
@@ -170,9 +180,13 @@ fun ChatRoute(
         onAddAttachments = chatViewModel::addAttachments,
         onRemoveAttachment = chatViewModel::removeAttachment,
         onReportAttachmentError = chatViewModel::reportAttachmentError,
+        onReportActionNotice = chatViewModel::reportActionNotice,
         onSetUploadingAttachments = chatViewModel::setUploadingAttachments,
         onSendWithPayloads = chatViewModel::sendPromptWithPayloads,
         onLoadRemoteMedia = chatViewModel::loadRemoteMediaBytes,
+        onDownloadRemoteFile = chatViewModel::downloadRemoteFile,
+        onReadRemoteTextPreview = chatViewModel::readRemoteTextPreview,
+        onOpenWorkspaceFiles = onOpenWorkspaceFiles,
         onOpenSettings = onOpenSettings,
         onOpenDiagnostics = { onOpenDiagnostics(uiState.activeNode?.id) },
         modifier = modifier,
@@ -206,12 +220,20 @@ fun ChatScreen(
     onAddAttachments: (List<ComposerAttachment>, String) -> Unit = { _, _ -> },
     onRemoveAttachment: (String) -> Unit = {},
     onReportAttachmentError: (String) -> Unit = {},
+    onReportActionNotice: (String) -> Unit = {},
     onSetUploadingAttachments: (Boolean) -> Unit = {},
     onSendWithPayloads: (String, List<OutgoingAttachmentPayload>, () -> Unit) -> Unit = { prompt, _, clear ->
         clear()
         onSendPrompt(prompt)
     },
-    onLoadRemoteMedia: suspend (String) -> ByteArray? = { null },
+    onLoadRemoteMedia: suspend (String, String?) -> ByteArray? = { _, _ -> null },
+    onDownloadRemoteFile: suspend (String, String?) -> Result<DownloadedFilePayload> = { remotePath, _ ->
+        Result.failure(UnsupportedOperationException("Download unavailable for $remotePath"))
+    },
+    onReadRemoteTextPreview: suspend (String, String?) -> Result<WorkspaceFileTextPreview> = { remotePath, _ ->
+        Result.failure(UnsupportedOperationException("Preview unavailable for $remotePath"))
+    },
+    onOpenWorkspaceFiles: (String?, String?) -> Unit = { _, _ -> },
     showDebugFeatures: Boolean = BuildConfig.DEBUG,
 ) {
     val adaptiveInfo = currentWindowAdaptiveInfoV2()
@@ -348,6 +370,13 @@ fun ChatScreen(
             },
             onRemoveAttachment = onRemoveAttachment,
             onLoadRemoteMedia = onLoadRemoteMedia,
+            onDownloadRemoteFile = onDownloadRemoteFile,
+            onReadRemoteTextPreview = onReadRemoteTextPreview,
+            onOpenWorkspaceFiles = {
+                onOpenWorkspaceFiles(uiState.activeSession?.cwd, uiState.activeSessionId)
+            },
+            onReportActionNotice = onReportActionNotice,
+            onReportAttachmentError = onReportAttachmentError,
         )
     }
 
@@ -607,12 +636,146 @@ private fun ChatDetailScaffold(
     onPickImages: () -> Unit = {},
     onPickFiles: () -> Unit = {},
     onRemoveAttachment: (String) -> Unit = {},
-    onLoadRemoteMedia: suspend (String) -> ByteArray? = { null },
+    onLoadRemoteMedia: suspend (String, String?) -> ByteArray? = { _, _ -> null },
+    onDownloadRemoteFile: suspend (String, String?) -> Result<DownloadedFilePayload> = { remotePath, _ ->
+        Result.failure(UnsupportedOperationException("Download unavailable for $remotePath"))
+    },
+    onReadRemoteTextPreview: suspend (String, String?) -> Result<WorkspaceFileTextPreview> = { remotePath, _ ->
+        Result.failure(UnsupportedOperationException("Preview unavailable for $remotePath"))
+    },
+    onOpenWorkspaceFiles: () -> Unit = {},
+    onReportActionNotice: (String) -> Unit = {},
+    onReportAttachmentError: (String) -> Unit = {},
     showDebugFeatures: Boolean = BuildConfig.DEBUG,
 ) {
+    val context = LocalContext.current
+    val resources = LocalResources.current
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var previewImage by remember { mutableStateOf<Pair<ChatAttachment, Bitmap?>?>(null) }
+    var previewFileAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
+    var previewFileState by remember { mutableStateOf<WorkspaceFilePreviewState>(WorkspaceFilePreviewState.Idle) }
+    var busyAttachmentKeys by remember { mutableStateOf(emptySet<String>()) }
     val showInlineStatusInTitle = showDrawerMenu || LocalDensity.current.fontScale >= 1.35f
+
+    suspend fun resolveAttachmentPayload(attachment: ChatAttachment): Result<DownloadedFilePayload> {
+        val localUri = attachment.localUri
+        if (!localUri.isNullOrBlank()) {
+            return AttachmentSaver.readLocalUriBytes(context, localUri).map { bytes ->
+                DownloadedFilePayload(
+                    fileName = attachment.displayName,
+                    mimeType = attachment.mimeType,
+                    bytes = bytes,
+                )
+            }
+        }
+        val remotePath = attachment.remotePath
+        if (!remotePath.isNullOrBlank()) {
+            return onDownloadRemoteFile(remotePath, uiState.activeSessionId)
+        }
+        return Result.failure(IllegalStateException("Attachment path unavailable"))
+    }
+
+    fun launchDownloadToDevice(attachment: ChatAttachment) {
+        val busyKey = attachment.remotePath ?: attachment.localUri ?: attachment.id
+        if (busyKey in busyAttachmentKeys) return
+        scope.launch {
+            busyAttachmentKeys = busyAttachmentKeys + busyKey
+            try {
+                val payload = resolveAttachmentPayload(attachment).getOrElse { err ->
+                    onReportAttachmentError(
+                        err.message ?: resources.getString(R.string.attach_download_failed, attachment.displayName),
+                    )
+                    return@launch
+                }
+                AttachmentSaver.saveToDownloads(
+                    context = context,
+                    fileName = payload.fileName,
+                    mimeType = payload.mimeType,
+                    bytes = payload.bytes,
+                ).onSuccess { savedName ->
+                    onReportActionNotice(resources.getString(R.string.attach_saved_notice, savedName))
+                }.onFailure { err ->
+                    onReportAttachmentError(
+                        err.message ?: resources.getString(R.string.attach_download_failed, attachment.displayName),
+                    )
+                }
+            } finally {
+                busyAttachmentKeys = busyAttachmentKeys - busyKey
+            }
+        }
+    }
+
+    fun launchOpenOrShare(attachment: ChatAttachment, shareOnly: Boolean) {
+        val busyKey = attachment.remotePath ?: attachment.localUri ?: attachment.id
+        if (busyKey in busyAttachmentKeys) return
+        scope.launch {
+            busyAttachmentKeys = busyAttachmentKeys + busyKey
+            try {
+                val payload = resolveAttachmentPayload(attachment).getOrElse { err ->
+                    onReportAttachmentError(
+                        err.message ?: resources.getString(R.string.attach_download_failed, attachment.displayName),
+                    )
+                    return@launch
+                }
+                AttachmentSaver.openOrShareFile(
+                    context = context,
+                    fileName = payload.fileName,
+                    mimeType = payload.mimeType,
+                    bytes = payload.bytes,
+                    shareOnly = shareOnly,
+                ).onFailure { err ->
+                    onReportAttachmentError(
+                        err.message ?: resources.getString(R.string.attach_download_failed, attachment.displayName),
+                    )
+                }
+            } finally {
+                busyAttachmentKeys = busyAttachmentKeys - busyKey
+            }
+        }
+    }
+
+    fun openFileAttachment(attachment: ChatAttachment) {
+        val remotePath = attachment.remotePath
+        if (!attachment.isHttpUrl &&
+            !remotePath.isNullOrBlank() &&
+            isPreviewableTextAttachment(attachment.mimeType, attachment.displayName)
+        ) {
+            previewFileAttachment = attachment
+            previewFileState = WorkspaceFilePreviewState.Loading(remotePath, attachment.displayName)
+            scope.launch {
+                val previewRes = onReadRemoteTextPreview(remotePath, uiState.activeSessionId)
+                if (previewFileAttachment?.id != attachment.id) return@launch
+                previewFileState = previewRes.fold(
+                    onSuccess = { preview ->
+                        if (preview.binary) {
+                            WorkspaceFilePreviewState.Binary(
+                                path = preview.path,
+                                fileName = preview.fileName,
+                                mimeType = preview.mimeType,
+                                byteSize = preview.byteSize,
+                            )
+                        } else {
+                            WorkspaceFilePreviewState.Text(
+                                preview = preview,
+                                renderMarkdown = preview.language.equals("markdown", ignoreCase = true) ||
+                                    preview.fileName.endsWith(".md", ignoreCase = true),
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        WorkspaceFilePreviewState.Error(
+                            path = remotePath,
+                            fileName = attachment.displayName,
+                            message = err.message ?: resources.getString(R.string.attach_download_failed, attachment.displayName),
+                        )
+                    },
+                )
+            }
+        } else {
+            launchOpenOrShare(attachment, shareOnly = false)
+        }
+    }
     val isNearBottom by remember(listState) {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
@@ -647,6 +810,7 @@ private fun ChatDetailScaffold(
         lastMsg?.content?.length ?: 0,
         lastMsg?.reasoningText?.length ?: 0,
         lastMsg?.toolCalls?.size ?: 0,
+        lastMsg?.attachments?.size ?: 0,
         lastTool?.outputText?.length ?: 0,
         uiState.sessionPendingApprovals.size,
         uiState.isAwaitingFirstAssistantToken,
@@ -753,6 +917,12 @@ private fun ChatDetailScaffold(
                         sessionYolo = uiState.isSessionYolo,
                         onClick = onOpenApprovalPolicy,
                     )
+                    IconButton(onClick = onOpenWorkspaceFiles) {
+                        Icon(
+                            imageVector = HermesIcons.FolderOpen,
+                            contentDescription = stringResource(R.string.nav_workspace_files),
+                        )
+                    }
                     if (showInspectorToggle) {
                         IconButton(onClick = onToggleInspector) {
                             BadgedBox(
@@ -965,10 +1135,13 @@ private fun ChatDetailScaffold(
                                 messages = uiState.messages,
                                 listState = listState,
                                 isAwaitingFirstToken = uiState.isAwaitingFirstAssistantToken,
+                                busyAttachmentKeys = busyAttachmentKeys,
                                 onLoadRemoteMedia = onLoadRemoteMedia,
                                 onImageClick = { attachment, bitmap ->
                                     previewImage = attachment to bitmap
                                 },
+                                onFileClick = ::openFileAttachment,
+                                onDownloadAttachment = ::launchDownloadToDevice,
                             )
                         }
 
@@ -1091,11 +1264,60 @@ private fun ChatDetailScaffold(
     }
 
     previewImage?.let { (attachment, bitmap) ->
+        val busyKey = attachment.remotePath ?: attachment.localUri ?: attachment.id
         ImagePreviewDialog(
             attachment = attachment,
             initialBitmap = bitmap,
+            sessionId = uiState.activeSessionId,
+            isBusy = busyKey in busyAttachmentKeys,
+            onLoadRemoteMedia = onLoadRemoteMedia,
+            onSaveImage = { launchDownloadToDevice(attachment) },
+            onShareImage = { launchOpenOrShare(attachment, shareOnly = true) },
             onDismiss = { previewImage = null },
         )
+    }
+
+    if (previewFileState !is WorkspaceFilePreviewState.Idle) {
+        val activeAttachment = previewFileAttachment
+        val busyKey = activeAttachment?.let { it.remotePath ?: it.localUri ?: it.id }
+        Dialog(
+            onDismissRequest = {
+                previewFileAttachment = null
+                previewFileState = WorkspaceFilePreviewState.Idle
+            },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp, vertical = 20.dp),
+            ) {
+                WorkspaceFilePreviewCard(
+                    previewState = previewFileState,
+                    isSavingOrSharing = busyKey != null && busyKey in busyAttachmentKeys,
+                    onToggleMarkdownMode = {
+                        val current = previewFileState
+                        if (current is WorkspaceFilePreviewState.Text) {
+                            previewFileState = current.copy(renderMarkdown = !current.renderMarkdown)
+                        }
+                    },
+                    onSaveToDownloads = {
+                        activeAttachment?.let(::launchDownloadToDevice)
+                    },
+                    onShareFile = {
+                        activeAttachment?.let { launchOpenOrShare(it, shareOnly = true) }
+                    },
+                    onCopiedNotice = { fileName ->
+                        onReportActionNotice(resources.getString(R.string.files_copied_notice, fileName))
+                    },
+                    onClose = {
+                        previewFileAttachment = null
+                        previewFileState = WorkspaceFilePreviewState.Idle
+                    },
+                    onRetry = activeAttachment?.let { { openFileAttachment(it) } },
+                )
+            }
+        }
     }
 }
 
@@ -1161,8 +1383,11 @@ private fun ChatMessagesList(
     messages: List<ChatMessage>,
     listState: androidx.compose.foundation.lazy.LazyListState,
     isAwaitingFirstToken: Boolean,
-    onLoadRemoteMedia: suspend (String) -> ByteArray?,
+    busyAttachmentKeys: Set<String>,
+    onLoadRemoteMedia: suspend (String, String?) -> ByteArray?,
     onImageClick: (ChatAttachment, Bitmap?) -> Unit,
+    onFileClick: (ChatAttachment) -> Unit,
+    onDownloadAttachment: (ChatAttachment) -> Unit,
 ) {
     LazyColumn(
         state = listState,
@@ -1173,8 +1398,11 @@ private fun ChatMessagesList(
         items(messages, key = { it.id }) { msg ->
             ChatMessageBubble(
                 message = msg,
+                busyAttachmentKeys = busyAttachmentKeys,
                 onLoadRemoteMedia = onLoadRemoteMedia,
                 onImageClick = onImageClick,
+                onFileClick = onFileClick,
+                onDownloadAttachment = onDownloadAttachment,
             )
         }
         if (isAwaitingFirstToken) {
@@ -1230,8 +1458,11 @@ private fun AwaitingAssistantReplyBubble() {
 @Composable
 private fun ChatMessageBubble(
     message: ChatMessage,
-    onLoadRemoteMedia: suspend (String) -> ByteArray?,
+    busyAttachmentKeys: Set<String>,
+    onLoadRemoteMedia: suspend (String, String?) -> ByteArray?,
     onImageClick: (ChatAttachment, Bitmap?) -> Unit,
+    onFileClick: (ChatAttachment) -> Unit,
+    onDownloadAttachment: (ChatAttachment) -> Unit,
 ) {
     val isUser = message.role == ChatRole.USER
     val isSystem = message.role == ChatRole.SYSTEM
@@ -1359,11 +1590,15 @@ private fun ChatMessageBubble(
                     }
                 }
 
-                if (message.attachments.isNotEmpty()) {
+                if (isUser && message.attachments.isNotEmpty()) {
                     MessageAttachmentsStrip(
                         attachments = message.attachments,
+                        sessionId = message.sessionId,
+                        busyAttachmentKeys = busyAttachmentKeys,
                         onLoadRemoteMedia = onLoadRemoteMedia,
                         onImageClick = onImageClick,
+                        onFileClick = onFileClick,
+                        onDownloadAttachment = onDownloadAttachment,
                     )
                 }
 
@@ -1376,6 +1611,18 @@ private fun ChatMessageBubble(
                     } else {
                         ChatMarkdownView(markdown = message.content)
                     }
+                }
+
+                if (!isUser && message.attachments.isNotEmpty()) {
+                    MessageAttachmentsStrip(
+                        attachments = message.attachments,
+                        sessionId = message.sessionId,
+                        busyAttachmentKeys = busyAttachmentKeys,
+                        onLoadRemoteMedia = onLoadRemoteMedia,
+                        onImageClick = onImageClick,
+                        onFileClick = onFileClick,
+                        onDownloadAttachment = onDownloadAttachment,
+                    )
                 }
 
                 if (!message.errorMessage.isNullOrBlank()) {

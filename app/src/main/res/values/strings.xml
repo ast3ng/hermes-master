@@ -378,6 +378,38 @@
     <string name="attach_remote_unavailable">Preview unavailable</string>
     <string name="attach_error_max_count">You can attach up to %1$d items per message.</string>
     <string name="attach_error_read_failed">Unable to prepare attachment \"%1$s\".</string>
+    <string name="attach_download_a11y">Download %1$s</string>
+    <string name="attach_save_downloads">Save to Downloads</string>
+    <string name="attach_share_action">Share / Open with</string>
+    <string name="attach_saved_notice">Saved %1$s to Downloads.</string>
+    <string name="attach_download_failed">Unable to download \"%1$s\".</string>
+
+    <!-- Workspace Files Browser -->
+    <string name="nav_workspace_files">Workspace Files</string>
+    <string name="files_title">Workspace Files</string>
+    <string name="files_switch_workspace">Switch workspace</string>
+    <string name="files_refresh">Refresh directory</string>
+    <string name="files_navigate_up">Parent directory</string>
+    <string name="files_toggle_hidden">Hidden files</string>
+    <string name="files_search_hint">Filter by filename…</string>
+    <string name="files_empty_title">Directory is empty</string>
+    <string name="files_empty_body">No files or folders match the current filter.</string>
+    <string name="files_preview_placeholder_title">Select a file to inspect</string>
+    <string name="files_preview_placeholder_body">Tap any text, code, Markdown, image, or binary artifact on the left to preview or download it.</string>
+    <string name="files_preview_markdown_rendered">Rendered</string>
+    <string name="files_preview_markdown_source">Source</string>
+    <string name="files_preview_truncated">Showing preview prefix (full file is %1$s; use Download to save the complete file).</string>
+    <string name="files_binary_title">Binary or non-text file</string>
+    <string name="files_binary_body">Save to Downloads or open with another app on your device.</string>
+    <string name="files_copy_content">Copy text</string>
+    <string name="files_copied_notice">Copied %1$s to clipboard.</string>
+    <string name="files_workspaces_sheet_title">Workspaces &amp; Directories</string>
+    <string name="files_shortcut_session">Active session directory</string>
+    <string name="files_shortcut_default">Gateway default directory</string>
+    <string name="files_shortcut_project">Project</string>
+    <string name="files_shortcut_repo">Repository (%1$d sessions)</string>
+    <string name="files_shortcut_home">Host Home</string>
+    <string name="files_open_terminal_files">Browse terminal directory</string>
 
     <!-- Native Notifications -->
     <string name="notify_channel_approvals_name">Privileged Approvals</string>

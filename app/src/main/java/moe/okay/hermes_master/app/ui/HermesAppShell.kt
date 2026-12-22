@@ -53,6 +53,7 @@ import moe.okay.hermes_master.core.designsystem.theme.HermesThemeMode
 import moe.okay.hermes_master.core.model.HermesRoute
 import moe.okay.hermes_master.core.model.NotificationNavTarget
 import moe.okay.hermes_master.feature.chat.ChatRoute
+import moe.okay.hermes_master.feature.files.WorkspaceFilesRoute
 import moe.okay.hermes_master.feature.inbox.InboxRoute
 import moe.okay.hermes_master.feature.mcp.McpRoute
 import moe.okay.hermes_master.feature.settings.DesignSystemGalleryScreen
@@ -129,6 +130,9 @@ fun HermesAppShell(
                         onOpenDiagnostics = { nodeId ->
                             HermesBackStackController.openDiagnostics(backStack, nodeId)
                         },
+                        onOpenWorkspaceFiles = { path, sessionId ->
+                            HermesBackStackController.openWorkspaceFiles(backStack, path, sessionId)
+                        },
                     )
                 }
                 entry<HermesRoute.Inbox> {
@@ -154,7 +158,20 @@ fun HermesAppShell(
                     McpRoute(container = container)
                 }
                 entry<HermesRoute.Terminal> {
-                    TerminalRoute(container = container)
+                    TerminalRoute(
+                        container = container,
+                        onOpenWorkspaceFiles = { path ->
+                            HermesBackStackController.openWorkspaceFiles(backStack, path, null)
+                        },
+                    )
+                }
+                entry<HermesRoute.WorkspaceFiles> { route ->
+                    WorkspaceFilesRoute(
+                        container = container,
+                        initialPath = route.initialPath,
+                        sessionId = route.sessionId,
+                        onNavigateBack = { HermesBackStackController.popBack(backStack) },
+                    )
                 }
                 entry<HermesRoute.Settings> {
                     SettingsRoute(

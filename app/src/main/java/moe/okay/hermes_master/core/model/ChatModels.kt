@@ -27,6 +27,8 @@ data class SessionSummary(
     val subscriptionId: String? = null,
     val model: String? = null,
     val provider: String? = null,
+    val cwd: String? = null,
+    val gitBranch: String? = null,
     val updatedAtEpochMs: Long = 0L,
     val lastPreview: String = "",
     val pinned: Boolean = false,

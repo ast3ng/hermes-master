@@ -45,6 +45,7 @@ import moe.okay.hermes_master.core.model.ConnectionState
 import moe.okay.hermes_master.core.model.CronJob
 import moe.okay.hermes_master.core.model.DiagnosticStep
 import moe.okay.hermes_master.core.model.DiagnosticStepStatus
+import moe.okay.hermes_master.core.model.DownloadedFilePayload
 import moe.okay.hermes_master.core.model.GatewayErrorCodes
 import moe.okay.hermes_master.core.model.GatewayNodeConfig
 import moe.okay.hermes_master.core.model.HermesNotificationEvent
@@ -57,7 +58,6 @@ import moe.okay.hermes_master.core.model.MemoryOverview
 import moe.okay.hermes_master.core.model.MessageStatus
 import moe.okay.hermes_master.core.model.OutgoingAttachmentPayload
 import moe.okay.hermes_master.core.model.PendingApproval
-import moe.okay.hermes_master.core.model.parseHistoryAttachmentsAndText
 import moe.okay.hermes_master.core.model.SessionSummary
 import moe.okay.hermes_master.core.model.SkillItem
 import moe.okay.hermes_master.core.model.SlashCommandItem
@@ -67,6 +67,17 @@ import moe.okay.hermes_master.core.model.TerminalTransportMode
 import moe.okay.hermes_master.core.model.TokenUsage
 import moe.okay.hermes_master.core.model.ToolCallStatus
 import moe.okay.hermes_master.core.model.ToolCallStep
+import moe.okay.hermes_master.core.model.WorkspaceCatalog
+import moe.okay.hermes_master.core.model.WorkspaceDefaultCwd
+import moe.okay.hermes_master.core.model.WorkspaceDirectoryListing
+import moe.okay.hermes_master.core.model.WorkspaceFileTextPreview
+import moe.okay.hermes_master.core.model.WorkspaceShortcut
+import moe.okay.hermes_master.core.model.WorkspaceShortcutKind
+import moe.okay.hermes_master.core.model.attachmentBaseName
+import moe.okay.hermes_master.core.model.extractAssistantAttachmentsAndText
+import moe.okay.hermes_master.core.model.guessMimeFromFileName
+import moe.okay.hermes_master.core.model.mergeUniqueChatAttachments
+import moe.okay.hermes_master.core.model.parseHistoryAttachmentsAndText
 import moe.okay.hermes_master.core.network.ApprovalOutboundAction
 import moe.okay.hermes_master.core.network.HermesApprovalStateMachine
 import moe.okay.hermes_master.core.network.HermesRestClient
@@ -613,15 +624,45 @@ class RealHermesClient(
                     val encoded = Base64.getEncoder().encodeToString(item.bytes)
                     val mime = item.mimeType.ifBlank { "application/octet-stream" }
                     val dataUrl = "data:$mime;base64,$encoded"
-                    val attachRes = wsClient.callRpc(
-                        method = "file.attach",
-                        params = buildJsonObject {
-                            put("session_id", sessionId)
-                            put("data_url", dataUrl)
-                            put("name", item.displayName)
-                        },
-                        timeoutMs = 60_000L,
-                    ) as? JsonObject ?: error("Invalid file.attach response for ${item.displayName}")
+                    val attachRes = try {
+                        wsClient.callRpc(
+                            method = "file.attach",
+                            params = buildJsonObject {
+                                put("session_id", sessionId)
+                                put("data_url", dataUrl)
+                                put("name", item.displayName)
+                            },
+                            timeoutMs = 60_000L,
+                        ) as? JsonObject ?: error("Invalid file.attach response for ${item.displayName}")
+                    } catch (rpcErr: Throwable) {
+                        val node = currentNode ?: throw rpcErr
+                        val secret = credentialVault.getSecret(node.id)
+                        val uploadRes = restClient.uploadChatFile(
+                            node = node,
+                            secret = secret,
+                            fileName = item.displayName,
+                            mimeType = mime,
+                            bytes = item.bytes,
+                            profile = currentProfile,
+                        )
+                        val uploadedObj = (uploadRes as? RestResult.Success)?.value ?: throw rpcErr
+                        val stagedUpload = uploadedObj["staged_upload"] as? JsonObject
+                        val stagedPath = uploadedObj.str("path")?.takeIf { it.isNotBlank() }
+                        if (stagedUpload == null && stagedPath == null) throw rpcErr
+                        wsClient.callRpc(
+                            method = "file.attach",
+                            params = buildJsonObject {
+                                put("session_id", sessionId)
+                                put("name", item.displayName)
+                                if (stagedUpload != null) {
+                                    put("staged_upload", stagedUpload)
+                                } else if (stagedPath != null) {
+                                    put("path", stagedPath)
+                                }
+                            },
+                            timeoutMs = 60_000L,
+                        ) as? JsonObject ?: throw rpcErr
+                    }
                     val attached = attachRes.bool("attached") ?: false
                     val refText = attachRes.str("ref_text")?.takeIf { it.isNotBlank() }
                     val remotePath = attachRes.str("ref_path")?.takeIf { it.isNotBlank() }
@@ -726,17 +767,233 @@ class RealHermesClient(
         }
     }.map { }
 
-    override suspend fun fetchRemoteMediaBytes(remotePath: String): Result<ByteArray> = runCatching {
+    override suspend fun fetchRemoteMediaBytes(remotePath: String, sessionId: String?): Result<ByteArray> = runCatching {
         val node = requireNode()
         val secret = credentialVault.getSecret(node.id)
+        val trimmed = remotePath.trim()
+        val targetSessionId = sessionId ?: _activeSessionId.value
+
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            when (val proxied = restClient.proxyRemoteMedia(node, secret, trimmed, currentProfile)) {
+                is RestResult.Success -> return@runCatching proxied.value
+                is RestResult.Unauthorized -> error(proxied.message)
+                is RestResult.NotFound,
+                is RestResult.Failure,
+                -> {
+                    return@runCatching when (val direct = restClient.downloadDirectUrl(node, trimmed)) {
+                        is RestResult.Success -> direct.value.bytes
+                        is RestResult.Unauthorized -> error(direct.message)
+                        is RestResult.NotFound -> error(direct.message)
+                        is RestResult.Failure -> error(direct.message)
+                    }
+                }
+            }
+        }
+
+        val mediaRes = restClient.getMediaDataUrl(
+            node = node,
+            secret = secret,
+            remotePath = trimmed,
+            profile = currentProfile,
+        )
+        if (mediaRes is RestResult.Success) {
+            return@runCatching mediaRes.value
+        }
+        if (mediaRes is RestResult.Unauthorized) {
+            error(mediaRes.message)
+        }
+
+        val fsDataRes = restClient.readFsDataUrl(
+            node = node,
+            secret = secret,
+            remotePath = trimmed,
+            profile = currentProfile,
+            sessionId = targetSessionId,
+        )
+        if (fsDataRes is RestResult.Success) {
+            return@runCatching fsDataRes.value.first
+        }
+        if (fsDataRes is RestResult.Unauthorized) {
+            error(fsDataRes.message)
+        }
+
         when (
-            val res = restClient.getMediaDataUrl(
+            val downloadRes = restClient.downloadFsFile(
                 node = node,
                 secret = secret,
-                remotePath = remotePath,
+                remotePath = trimmed,
                 profile = currentProfile,
+                sessionId = targetSessionId,
             )
         ) {
+            is RestResult.Success -> downloadRes.value.bytes
+            is RestResult.Unauthorized -> error(downloadRes.message)
+            is RestResult.NotFound -> error(downloadRes.message)
+            is RestResult.Failure -> error(downloadRes.message)
+        }
+    }
+
+    override suspend fun downloadRemoteFile(
+        remotePath: String,
+        sessionId: String?,
+    ): Result<DownloadedFilePayload> = runCatching {
+        val node = requireNode()
+        val secret = credentialVault.getSecret(node.id)
+        val trimmed = remotePath.trim()
+        val targetSessionId = sessionId ?: _activeSessionId.value
+
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return@runCatching when (val direct = restClient.downloadDirectUrl(node, trimmed)) {
+                is RestResult.Success -> direct.value
+                is RestResult.Unauthorized -> error(direct.message)
+                is RestResult.NotFound -> error(direct.message)
+                is RestResult.Failure -> error(direct.message)
+            }
+        }
+
+        val fsDownload = restClient.downloadFsFile(
+            node = node,
+            secret = secret,
+            remotePath = trimmed,
+            profile = currentProfile,
+            sessionId = targetSessionId,
+        )
+        if (fsDownload is RestResult.Success) {
+            return@runCatching fsDownload.value
+        }
+        if (fsDownload is RestResult.Unauthorized) {
+            error(fsDownload.message)
+        }
+
+        val managedDownload = restClient.downloadManagedFile(
+            node = node,
+            secret = secret,
+            remotePath = trimmed,
+            profile = currentProfile,
+        )
+        if (managedDownload is RestResult.Success) {
+            return@runCatching managedDownload.value
+        }
+        if (managedDownload is RestResult.Unauthorized) {
+            error(managedDownload.message)
+        }
+
+        when (
+            val dataUrlFallback = restClient.readFsDataUrl(
+                node = node,
+                secret = secret,
+                remotePath = trimmed,
+                profile = currentProfile,
+                sessionId = targetSessionId,
+            )
+        ) {
+            is RestResult.Success -> {
+                val fileName = attachmentBaseName(trimmed, fallback = "attachment")
+                val (bytes, mime) = dataUrlFallback.value
+                DownloadedFilePayload(
+                    fileName = fileName,
+                    mimeType = mime.ifBlank { guessMimeFromFileName(fileName, "application/octet-stream") },
+                    bytes = bytes,
+                )
+            }
+            is RestResult.Unauthorized -> error(dataUrlFallback.message)
+            is RestResult.NotFound -> error((fsDownload as? RestResult.NotFound)?.message ?: dataUrlFallback.message)
+            is RestResult.Failure -> error((fsDownload as? RestResult.Failure)?.message ?: dataUrlFallback.message)
+        }
+    }
+
+    override suspend fun fetchDefaultWorkspaceCwd(): Result<WorkspaceDefaultCwd> = runCatching {
+        val node = requireNode()
+        val secret = credentialVault.getSecret(node.id)
+        when (val res = restClient.getDefaultCwd(node, secret, currentProfile)) {
+            is RestResult.Success -> res.value
+            is RestResult.Unauthorized -> error(res.message)
+            is RestResult.NotFound,
+            is RestResult.Failure,
+            -> {
+                val activeSession = _sessions.value.firstOrNull { it.sessionId == _activeSessionId.value }
+                WorkspaceDefaultCwd(
+                    cwd = activeSession?.cwd?.takeIf { it.isNotBlank() } ?: "~",
+                    branch = activeSession?.gitBranch,
+                )
+            }
+        }
+    }
+
+    override suspend fun fetchWorkspaceCatalog(scan: Boolean): Result<WorkspaceCatalog> = runCatching {
+        val node = requireNode()
+        val secret = credentialVault.getSecret(node.id)
+        val activeSession = _sessions.value.firstOrNull { it.sessionId == _activeSessionId.value }
+        val baseCatalog = when (val res = restClient.getChatWorkspaces(node, secret, currentProfile, scan)) {
+            is RestResult.Success -> res.value
+            is RestResult.Unauthorized -> error(res.message)
+            is RestResult.NotFound,
+            is RestResult.Failure,
+            -> {
+                val fallback = fetchDefaultWorkspaceCwd().getOrElse { WorkspaceDefaultCwd("~") }
+                WorkspaceCatalog(
+                    defaultCwd = fallback.cwd,
+                    shortcuts = listOf(
+                        WorkspaceShortcut(
+                            label = attachmentBaseName(fallback.cwd, fallback = fallback.cwd),
+                            path = fallback.cwd,
+                            kind = WorkspaceShortcutKind.DEFAULT_CWD,
+                        ),
+                    ),
+                )
+            }
+        }
+
+        val sessionCwd = activeSession?.cwd?.takeIf { it.isNotBlank() }
+        if (sessionCwd == null) {
+            baseCatalog
+        } else {
+            val sessionShortcut = WorkspaceShortcut(
+                label = activeSession.title.ifBlank { attachmentBaseName(sessionCwd, sessionCwd) },
+                path = sessionCwd,
+                kind = WorkspaceShortcutKind.SESSION_CWD,
+            )
+            val normalizedSession = sessionCwd.trimEnd('/', '\\').ifBlank { sessionCwd }
+            val filtered = baseCatalog.shortcuts.filterNot {
+                it.path.trimEnd('/', '\\').ifBlank { it.path } == normalizedSession
+            }
+            baseCatalog.copy(shortcuts = listOf(sessionShortcut) + filtered)
+        }
+    }
+
+    override suspend fun listWorkspaceDirectory(path: String): Result<WorkspaceDirectoryListing> = runCatching {
+        val node = requireNode()
+        val secret = credentialVault.getSecret(node.id)
+        val targetPath = path.trim().ifBlank { "~" }
+        when (val res = restClient.listFsDirectory(node, secret, targetPath, currentProfile)) {
+            is RestResult.Success -> {
+                val listing = res.value
+                if (!listing.error.isNullOrBlank()) {
+                    error(listing.error)
+                }
+                listing
+            }
+            is RestResult.Unauthorized -> error(res.message)
+            is RestResult.NotFound -> {
+                when (val fallback = restClient.listManagedFiles(node, secret, targetPath, currentProfile)) {
+                    is RestResult.Success -> fallback.value
+                    is RestResult.Unauthorized -> error(fallback.message)
+                    is RestResult.NotFound -> error(fallback.message)
+                    is RestResult.Failure -> error(fallback.message)
+                }
+            }
+            is RestResult.Failure -> error(res.message)
+        }
+    }
+
+    override suspend fun readWorkspaceFileText(
+        path: String,
+        sessionId: String?,
+    ): Result<WorkspaceFileTextPreview> = runCatching {
+        val node = requireNode()
+        val secret = credentialVault.getSecret(node.id)
+        val targetSessionId = sessionId ?: _activeSessionId.value
+        when (val res = restClient.readFsText(node, secret, path, currentProfile, targetSessionId)) {
             is RestResult.Success -> res.value
             is RestResult.Unauthorized -> error(res.message)
             is RestResult.NotFound -> error(res.message)
@@ -1765,9 +2022,16 @@ class RealHermesClient(
                 }
                 val parsed = TurnSegmentAccumulator.parseDeltaEvent(event)
                 val acc = turnAccumulators.getOrPut(resolvedTurnId) { TurnSegmentAccumulator(resolvedTurnId) }
-                val updatedText = acc.applyDelta(parsed.text, parsed.segment, parsed.offset)
+                val updatedRawText = acc.applyDelta(parsed.text, parsed.segment, parsed.offset)
+                val (cleanedText, extractedAttachments) = extractAssistantAttachmentsAndText(
+                    rawText = updatedRawText,
+                    isStreaming = true,
+                )
                 updateStreamingAssistant(sid, resolvedTurnId) { msg ->
-                    msg.copy(content = updatedText)
+                    msg.copy(
+                        content = cleanedText,
+                        attachments = mergeUniqueChatAttachments(msg.attachments, extractedAttachments),
+                    )
                 }
             }
 
@@ -1798,13 +2062,20 @@ class RealHermesClient(
                     latestStreamingTurnId(sid) ?: "turn-pending-${nowMs()}"
                 }
                 val acc = turnAccumulators.getOrPut(turnId) { TurnSegmentAccumulator(turnId) }
-                val updatedText = acc.sealInterim(
+                val updatedRawText = acc.sealInterim(
                     text = event.payload.str("text"),
                     alreadyStreamed = event.payload.bool("already_streamed") ?: true,
                     segment = (event.payload["segment"] as? JsonPrimitive)?.intOrNull,
                 )
+                val (cleanedText, extractedAttachments) = extractAssistantAttachmentsAndText(
+                    rawText = updatedRawText,
+                    isStreaming = false,
+                )
                 updateStreamingAssistant(sid, turnId) { msg ->
-                    msg.copy(content = updatedText)
+                    msg.copy(
+                        content = cleanedText,
+                        attachments = mergeUniqueChatAttachments(msg.attachments, extractedAttachments),
+                    )
                 }
             }
 
@@ -1864,14 +2135,24 @@ class RealHermesClient(
                 }
                 var resolvedReplyPreview = finalContent
                 val errorReason = event.payload.str("error") ?: event.payload.str("failure_reason")
+                val completeContentArray = event.payload["content"] as? JsonArray
                 updateStreamingAssistant(sid, turnId) { msg ->
                     val cleanedTools = msg.toolCalls.filterNot { it.status == ToolCallStatus.GENERATING }
-                    val mergedContent = finalContent.ifEmpty { msg.content }
-                    resolvedReplyPreview = mergedContent
+                    val rawMerged = finalContent.ifEmpty { msg.content }
+                    val (cleanedText, parsedAttachments) = extractAssistantAttachmentsAndText(
+                        rawText = rawMerged,
+                        contentArray = completeContentArray,
+                        isStreaming = false,
+                    )
+                    val mergedAttachments = mergeUniqueChatAttachments(msg.attachments, parsedAttachments)
+                    resolvedReplyPreview = cleanedText.ifBlank {
+                        mergedAttachments.joinToString(", ") { it.displayName }
+                    }
                     msg.copy(
-                        content = mergedContent,
+                        content = cleanedText,
                         reasoningText = acc.renderedReasoning().ifEmpty { msg.reasoningText },
                         toolCalls = cleanedTools,
+                        attachments = mergedAttachments,
                         status = finalStatus,
                         usage = usage ?: msg.usage,
                         errorMessage = errorReason,
@@ -2037,6 +2318,9 @@ class RealHermesClient(
                 executionGeneration = obj.long("execution_generation") ?: 0L,
                 model = obj.str("model"),
                 provider = obj.str("provider"),
+                cwd = obj.str("cwd")?.takeIf { it.isNotBlank() },
+                gitBranch = obj.str("git_branch")?.takeIf { it.isNotBlank() }
+                    ?: obj.str("branch")?.takeIf { it.isNotBlank() },
                 updatedAtEpochMs = updatedAtMs,
                 lastPreview = preview,
                 pinned = obj.bool("pinned") ?: false,
@@ -2074,6 +2358,11 @@ class RealHermesClient(
             subscriptionId = res.str("subscription_id"),
             model = info?.str("model")?.takeIf { it.isNotBlank() } ?: res.str("model") ?: existing?.model,
             provider = info?.str("provider")?.takeIf { it.isNotBlank() } ?: res.str("provider") ?: existing?.provider,
+            cwd = info?.str("cwd")?.takeIf { it.isNotBlank() } ?: res.str("cwd")?.takeIf { it.isNotBlank() } ?: existing?.cwd,
+            gitBranch = info?.str("branch")?.takeIf { it.isNotBlank() }
+                ?: info?.str("git_branch")?.takeIf { it.isNotBlank() }
+                ?: res.str("branch")?.takeIf { it.isNotBlank() }
+                ?: existing?.gitBranch,
             updatedAtEpochMs = maxOf(snapshotUpdatedAt, existing?.updatedAtEpochMs ?: 0L),
             lastPreview = preview,
             pinned = info?.bool("pinned") ?: res.bool("pinned") ?: existing?.pinned ?: false,
@@ -2383,7 +2672,12 @@ class RealHermesClient(
                 }
 
                 "assistant" -> {
-                    val text = extractTranscriptText(obj)
+                    val rawText = extractTranscriptText(obj)
+                    val (cleanedText, parsedAttachments) = extractAssistantAttachmentsAndText(
+                        rawText = rawText,
+                        contentArray = obj["content"] as? JsonArray,
+                        isStreaming = false,
+                    )
                     val reasoning = obj.str("reasoning")
                         ?: obj.str("reasoning_content")
                         .orEmpty()
@@ -2391,7 +2685,7 @@ class RealHermesClient(
                     val turnAdditions = mergeToolsIntoList(pendingTools, storedToolSteps)
                     pendingTools.clear()
 
-                    if (text.isBlank() && reasoning.isBlank() && turnAdditions.isEmpty()) {
+                    if (cleanedText.isBlank() && reasoning.isBlank() && turnAdditions.isEmpty() && parsedAttachments.isEmpty()) {
                         return@forEachIndexed
                     }
 
@@ -2401,9 +2695,10 @@ class RealHermesClient(
                     if (existingIdx != null) {
                         val existing = result[existingIdx]
                         result[existingIdx] = existing.copy(
-                            content = mergeDistinctSections(existing.content, text),
+                            content = mergeDistinctSections(existing.content, cleanedText),
                             reasoningText = mergeDistinctSections(existing.reasoningText, reasoning),
                             toolCalls = mergeToolsIntoList(existing.toolCalls, turnAdditions),
+                            attachments = mergeUniqueChatAttachments(existing.attachments, parsedAttachments),
                             createdAtEpochMs = when {
                                 existing.createdAtEpochMs > 0L -> existing.createdAtEpochMs
                                 else -> createdMs
@@ -2416,9 +2711,10 @@ class RealHermesClient(
                                 id = rowId?.let { "row-$it" } ?: "hist-a-$index",
                                 sessionId = sessionId,
                                 role = ChatRole.ASSISTANT,
-                                content = text,
+                                content = cleanedText,
                                 reasoningText = reasoning,
                                 toolCalls = turnAdditions,
+                                attachments = parsedAttachments,
                                 status = MessageStatus.COMPLETE,
                                 createdAtEpochMs = createdMs,
                             ),

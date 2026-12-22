@@ -8,6 +8,7 @@ import moe.okay.hermes_master.core.model.ChatMessage
 import moe.okay.hermes_master.core.model.ConnectionDiagnostics
 import moe.okay.hermes_master.core.model.ConnectionState
 import moe.okay.hermes_master.core.model.CronJob
+import moe.okay.hermes_master.core.model.DownloadedFilePayload
 import moe.okay.hermes_master.core.model.GatewayNodeConfig
 import moe.okay.hermes_master.core.model.HermesNotificationEvent
 import moe.okay.hermes_master.core.model.HostTerminalMeta
@@ -23,6 +24,10 @@ import moe.okay.hermes_master.core.model.SlashCommandItem
 import moe.okay.hermes_master.core.model.SlashDispatchResult
 import moe.okay.hermes_master.core.model.TerminalProcessEntry
 import moe.okay.hermes_master.core.model.TerminalTransportMode
+import moe.okay.hermes_master.core.model.WorkspaceCatalog
+import moe.okay.hermes_master.core.model.WorkspaceDefaultCwd
+import moe.okay.hermes_master.core.model.WorkspaceDirectoryListing
+import moe.okay.hermes_master.core.model.WorkspaceFileTextPreview
 
 /**
  * Unified gateway workspace contract implemented by both [RealHermesClient] and [MockHermesClient].
@@ -61,7 +66,12 @@ interface HermesClient {
         text: String,
         attachments: List<OutgoingAttachmentPayload> = emptyList(),
     ): Result<Unit>
-    suspend fun fetchRemoteMediaBytes(remotePath: String): Result<ByteArray>
+    suspend fun fetchRemoteMediaBytes(remotePath: String, sessionId: String? = null): Result<ByteArray>
+    suspend fun downloadRemoteFile(remotePath: String, sessionId: String? = null): Result<DownloadedFilePayload>
+    suspend fun fetchDefaultWorkspaceCwd(): Result<WorkspaceDefaultCwd>
+    suspend fun fetchWorkspaceCatalog(scan: Boolean = false): Result<WorkspaceCatalog>
+    suspend fun listWorkspaceDirectory(path: String): Result<WorkspaceDirectoryListing>
+    suspend fun readWorkspaceFileText(path: String, sessionId: String? = null): Result<WorkspaceFileTextPreview>
     suspend fun interruptSession(sessionId: String): Result<Unit>
     suspend fun steerSession(sessionId: String, text: String): Result<Unit>
     suspend fun respondApproval(approvalKey: String, choice: ApprovalChoice, reason: String? = null): Result<Unit>

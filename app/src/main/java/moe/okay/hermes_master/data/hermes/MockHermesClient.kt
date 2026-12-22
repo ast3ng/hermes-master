@@ -1,6 +1,9 @@
 package moe.okay.hermes_master.data.hermes
 
+import java.io.ByteArrayOutputStream
 import java.util.UUID
+import java.util.zip.CRC32
+import java.util.zip.Deflater
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -27,6 +30,7 @@ import moe.okay.hermes_master.core.model.ConnectionState
 import moe.okay.hermes_master.core.model.CronJob
 import moe.okay.hermes_master.core.model.DiagnosticStep
 import moe.okay.hermes_master.core.model.DiagnosticStepStatus
+import moe.okay.hermes_master.core.model.DownloadedFilePayload
 import moe.okay.hermes_master.core.model.GatewayNodeConfig
 import moe.okay.hermes_master.core.model.HermesNotificationEvent
 import moe.okay.hermes_master.core.model.HostTerminalMeta
@@ -49,6 +53,17 @@ import moe.okay.hermes_master.core.model.TerminalTransportMode
 import moe.okay.hermes_master.core.model.TokenUsage
 import moe.okay.hermes_master.core.model.ToolCallStatus
 import moe.okay.hermes_master.core.model.ToolCallStep
+import moe.okay.hermes_master.core.model.WorkspaceCatalog
+import moe.okay.hermes_master.core.model.WorkspaceDefaultCwd
+import moe.okay.hermes_master.core.model.WorkspaceDirEntry
+import moe.okay.hermes_master.core.model.WorkspaceDirectoryListing
+import moe.okay.hermes_master.core.model.WorkspaceFileTextPreview
+import moe.okay.hermes_master.core.model.WorkspaceShortcut
+import moe.okay.hermes_master.core.model.WorkspaceShortcutKind
+import moe.okay.hermes_master.core.model.attachmentBaseName
+import moe.okay.hermes_master.core.model.extractAssistantAttachmentsAndText
+import moe.okay.hermes_master.core.model.guessMimeFromFileName
+import moe.okay.hermes_master.core.model.mergeUniqueChatAttachments
 
 /**
  * High-fidelity offline simulator implementing every contract item in
@@ -412,16 +427,32 @@ class MockHermesClient(
             }
 
             val markdownChunks = buildMockMarkdownChunks(text, chatAttachments)
+            val fullMockBuffer = StringBuilder()
             for (chunk in markdownChunks) {
                 if (stepDelayMs > 0) delay(stepDelayMs)
+                fullMockBuffer.append(chunk)
+                val (cleanedText, extractedAttachments) = extractAssistantAttachmentsAndText(
+                    rawText = fullMockBuffer.toString(),
+                    isStreaming = true,
+                )
                 updateAssistant(sessionId, assistantId) { msg ->
-                    msg.copy(content = msg.content + chunk)
+                    msg.copy(
+                        content = cleanedText,
+                        attachments = mergeUniqueChatAttachments(msg.attachments, extractedAttachments),
+                    )
                 }
             }
 
-            val finalContent = markdownChunks.joinToString("")
+            val rawFinalContent = markdownChunks.joinToString("")
+            val (finalCleanedContent, finalAttachments) = extractAssistantAttachmentsAndText(
+                rawText = rawFinalContent,
+                isStreaming = false,
+            )
             updateAssistant(sessionId, assistantId) { msg ->
+                val mergedAttachments = mergeUniqueChatAttachments(msg.attachments, finalAttachments)
                 msg.copy(
+                    content = finalCleanedContent,
+                    attachments = mergedAttachments,
                     status = MessageStatus.COMPLETE,
                     usage = TokenUsage(inputTokens = 640, outputTokens = 185, reasoningTokens = 92),
                 )
@@ -444,7 +475,7 @@ class MockHermesClient(
                 HermesNotificationEvent.TurnCompleted(
                     sessionId = sessionId,
                     sessionTitle = sessionTitle,
-                    replyPreview = finalContent,
+                    replyPreview = finalCleanedContent,
                 ),
             )
         }
@@ -452,8 +483,77 @@ class MockHermesClient(
         return Result.success(Unit)
     }
 
-    override suspend fun fetchRemoteMediaBytes(remotePath: String): Result<ByteArray> =
-        Result.failure(UnsupportedOperationException("Mock remote media fetch not available for $remotePath"))
+    override suspend fun fetchRemoteMediaBytes(remotePath: String, sessionId: String?): Result<ByteArray> =
+        runCatching {
+            val file = mockWorkspaceFiles[remotePath.trim()]
+                ?: error("Mock remote media not found: $remotePath")
+            file.bytes
+        }
+
+    override suspend fun downloadRemoteFile(
+        remotePath: String,
+        sessionId: String?,
+    ): Result<DownloadedFilePayload> = runCatching {
+        val trimmed = remotePath.trim()
+        val file = mockWorkspaceFiles[trimmed]
+            ?: error("Mock workspace file not found: $trimmed")
+        DownloadedFilePayload(
+            fileName = attachmentBaseName(trimmed, fallback = "attachment"),
+            mimeType = file.mimeType,
+            bytes = file.bytes,
+        )
+    }
+
+    override suspend fun fetchDefaultWorkspaceCwd(): Result<WorkspaceDefaultCwd> =
+        Result.success(WorkspaceDefaultCwd(cwd = MOCK_WORKSPACE_ROOT, branch = "main"))
+
+    override suspend fun fetchWorkspaceCatalog(scan: Boolean): Result<WorkspaceCatalog> =
+        Result.success(
+            WorkspaceCatalog(
+                defaultCwd = MOCK_WORKSPACE_ROOT,
+                home = "/home/hermes",
+                shortcuts = listOf(
+                    WorkspaceShortcut("hermes-master", MOCK_WORKSPACE_ROOT, WorkspaceShortcutKind.SESSION_CWD, sessionCount = 2),
+                    WorkspaceShortcut("hermes-agent", "/home/hermes/projects/hermes-agent", WorkspaceShortcutKind.REPO, sessionCount = 1),
+                    WorkspaceShortcut("Home", "/home/hermes", WorkspaceShortcutKind.HOME),
+                ),
+            ),
+        )
+
+    override suspend fun listWorkspaceDirectory(path: String): Result<WorkspaceDirectoryListing> = runCatching {
+        val normalized = path.trim().ifBlank { MOCK_WORKSPACE_ROOT }.trimEnd('/').ifBlank { "/" }
+        val entries = mockWorkspaceDirs[normalized]
+            ?: error("Directory not found: $normalized")
+        val parent = when (normalized) {
+            "/" -> null
+            MOCK_WORKSPACE_ROOT -> "/workspace"
+            else -> normalized.substringBeforeLast('/', "").ifBlank { "/" }
+        }
+        WorkspaceDirectoryListing(
+            path = normalized,
+            parentPath = parent,
+            entries = entries,
+        )
+    }
+
+    override suspend fun readWorkspaceFileText(
+        path: String,
+        sessionId: String?,
+    ): Result<WorkspaceFileTextPreview> = runCatching {
+        val trimmed = path.trim()
+        val file = mockWorkspaceFiles[trimmed]
+            ?: error("File not found: $trimmed")
+        WorkspaceFileTextPreview(
+            path = trimmed,
+            fileName = attachmentBaseName(trimmed, fallback = "file"),
+            text = if (file.binary) "" else file.bytes.decodeToString(),
+            language = file.language,
+            mimeType = file.mimeType,
+            byteSize = file.bytes.size.toLong(),
+            binary = file.binary,
+            truncated = false,
+        )
+    }
 
     override suspend fun interruptSession(sessionId: String): Result<Unit> {
         activeTurnJobs.remove(sessionId)?.cancel()
@@ -915,6 +1015,14 @@ class MockHermesClient(
         } else {
             ""
         }
+        val lower = prompt.lowercase()
+        if (listOf("file", "attach", "chart", "report", "csv", "image", "png", "导出", "附件", "文件", "图片").any { it in lower }) {
+            return listOf(
+                "${attachmentNote}Generated the workspace report and preview image:\n\n",
+                "MEDIA:$MOCK_WORKSPACE_ROOT/assets/architecture.png\n",
+                "MEDIA:$MOCK_WORKSPACE_ROOT/reports/summary.csv\n",
+            )
+        }
         val title = prompt.trim().ifBlank { attachments.firstOrNull()?.displayName ?: "request" }.take(60)
         return listOf(
             "${attachmentNote}Completed analysis for **$title**.\n\n",
@@ -924,11 +1032,156 @@ class MockHermesClient(
     }
 
     companion object {
+        private const val MOCK_WORKSPACE_ROOT = "/workspace/hermes-master"
+
+        private class MockFileEntry(
+            val mimeType: String,
+            val language: String,
+            val bytes: ByteArray,
+            val binary: Boolean = false,
+        )
+
+        private val samplePngBytes: ByteArray by lazy { createSamplePngBytes() }
+        private val samplePdfBytes: ByteArray by lazy { "%PDF-1.4\n% Hermes Mock Report\n".toByteArray() }
+
+        private val mockWorkspaceFiles: Map<String, MockFileEntry> by lazy {
+            mapOf(
+                "$MOCK_WORKSPACE_ROOT/README.md" to MockFileEntry(
+                    mimeType = "text/plain",
+                    language = "markdown",
+                    bytes = "# Hermes Master\n\nNative Android workstation for Hermes Agent.\n\n- Streaming chat + approvals\n- Workspace file browser\n- Agent attachment previews\n".toByteArray(),
+                ),
+                "$MOCK_WORKSPACE_ROOT/settings.gradle.kts" to MockFileEntry(
+                    mimeType = "text/plain",
+                    language = "kotlin",
+                    bytes = "rootProject.name = \"hermes-master\"\ninclude(\":app\")\n".toByteArray(),
+                ),
+                "$MOCK_WORKSPACE_ROOT/assets/architecture.png" to MockFileEntry(
+                    mimeType = "image/png",
+                    language = "text",
+                    bytes = samplePngBytes,
+                    binary = true,
+                ),
+                "$MOCK_WORKSPACE_ROOT/reports/summary.csv" to MockFileEntry(
+                    mimeType = "text/csv",
+                    language = "csv",
+                    bytes = "suite,tests,passed,latency_ms\nprotocol,26,26,142\nui,18,18,89\nrelease_r8,1,1,4210\n".toByteArray(),
+                ),
+                "$MOCK_WORKSPACE_ROOT/reports/release-audit.pdf" to MockFileEntry(
+                    mimeType = "application/pdf",
+                    language = "text",
+                    bytes = samplePdfBytes,
+                    binary = true,
+                ),
+                "$MOCK_WORKSPACE_ROOT/docs/HERMES_API_CONTRACT.md" to MockFileEntry(
+                    mimeType = "text/plain",
+                    language = "markdown",
+                    bytes = "# Hermes API Contract\n\n- WebSocket: `/api/ws` (newline-delimited JSON-RPC)\n- Workspace Files: `/api/fs/list`, `/api/fs/read-text`, `/api/fs/download`\n".toByteArray(),
+                ),
+                "/home/hermes/projects/hermes-agent/pyproject.toml" to MockFileEntry(
+                    mimeType = "application/toml",
+                    language = "toml",
+                    bytes = "[project]\nname = \"hermes-agent\"\nversion = \"2026.12.0\"\n".toByteArray(),
+                ),
+            )
+        }
+
+        private val mockWorkspaceDirs: Map<String, List<WorkspaceDirEntry>> by lazy {
+            mapOf(
+                "/workspace" to listOf(
+                    WorkspaceDirEntry("hermes-master", MOCK_WORKSPACE_ROOT, isDirectory = true),
+                ),
+                MOCK_WORKSPACE_ROOT to listOf(
+                    WorkspaceDirEntry("assets", "$MOCK_WORKSPACE_ROOT/assets", isDirectory = true),
+                    WorkspaceDirEntry("docs", "$MOCK_WORKSPACE_ROOT/docs", isDirectory = true),
+                    WorkspaceDirEntry("reports", "$MOCK_WORKSPACE_ROOT/reports", isDirectory = true),
+                    WorkspaceDirEntry("README.md", "$MOCK_WORKSPACE_ROOT/README.md", isDirectory = false, sizeBytes = 148L),
+                    WorkspaceDirEntry("settings.gradle.kts", "$MOCK_WORKSPACE_ROOT/settings.gradle.kts", isDirectory = false, sizeBytes = 52L),
+                ),
+                "$MOCK_WORKSPACE_ROOT/assets" to listOf(
+                    WorkspaceDirEntry("architecture.png", "$MOCK_WORKSPACE_ROOT/assets/architecture.png", isDirectory = false, sizeBytes = samplePngBytes.size.toLong()),
+                ),
+                "$MOCK_WORKSPACE_ROOT/docs" to listOf(
+                    WorkspaceDirEntry("HERMES_API_CONTRACT.md", "$MOCK_WORKSPACE_ROOT/docs/HERMES_API_CONTRACT.md", isDirectory = false, sizeBytes = 132L),
+                ),
+                "$MOCK_WORKSPACE_ROOT/reports" to listOf(
+                    WorkspaceDirEntry("summary.csv", "$MOCK_WORKSPACE_ROOT/reports/summary.csv", isDirectory = false, sizeBytes = 86L),
+                    WorkspaceDirEntry("release-audit.pdf", "$MOCK_WORKSPACE_ROOT/reports/release-audit.pdf", isDirectory = false, sizeBytes = samplePdfBytes.size.toLong()),
+                ),
+                "/home/hermes" to listOf(
+                    WorkspaceDirEntry("projects", "/home/hermes/projects", isDirectory = true),
+                ),
+                "/home/hermes/projects" to listOf(
+                    WorkspaceDirEntry("hermes-agent", "/home/hermes/projects/hermes-agent", isDirectory = true),
+                ),
+                "/home/hermes/projects/hermes-agent" to listOf(
+                    WorkspaceDirEntry("pyproject.toml", "/home/hermes/projects/hermes-agent/pyproject.toml", isDirectory = false, sizeBytes = 56L),
+                ),
+            )
+        }
+
+        private fun createSamplePngBytes(): ByteArray {
+            val width = 16
+            val height = 16
+            val raw = ByteArrayOutputStream()
+            for (y in 0 until height) {
+                raw.write(0)
+                for (x in 0 until width) {
+                    val accent = (x + y) % 4 == 0
+                    raw.write(if (accent) 94 else 32)
+                    raw.write(if (accent) 168 else 72)
+                    raw.write(if (accent) 255 else 148)
+                    raw.write(255)
+                }
+            }
+            val deflater = Deflater()
+            val compressed = ByteArrayOutputStream()
+            val rawBytes = raw.toByteArray()
+            deflater.setInput(rawBytes)
+            deflater.finish()
+            val buf = ByteArray(512)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(buf)
+                compressed.write(buf, 0, n)
+            }
+            deflater.end()
+
+            fun writeChunk(out: ByteArrayOutputStream, type: String, data: ByteArray) {
+                fun writeInt(v: Int) {
+                    out.write((v ushr 24) and 0xFF)
+                    out.write((v ushr 16) and 0xFF)
+                    out.write((v ushr 8) and 0xFF)
+                    out.write(v and 0xFF)
+                }
+                val typeBytes = type.toByteArray(Charsets.US_ASCII)
+                writeInt(data.size)
+                out.write(typeBytes)
+                out.write(data)
+                val crc = CRC32().apply {
+                    update(typeBytes)
+                    update(data)
+                }.value.toInt()
+                writeInt(crc)
+            }
+
+            val png = ByteArrayOutputStream()
+            png.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+            val ihdr = ByteArrayOutputStream().apply {
+                write(byteArrayOf(0, 0, 0, width.toByte(), 0, 0, 0, height.toByte(), 8, 6, 0, 0, 0))
+            }.toByteArray()
+            writeChunk(png, "IHDR", ihdr)
+            writeChunk(png, "IDAT", compressed.toByteArray())
+            writeChunk(png, "IEND", ByteArray(0))
+            return png.toByteArray()
+        }
+
         private fun seedSessions(now: Long): List<SessionSummary> = listOf(
             SessionSummary(
                 sessionId = "mock-session-1",
                 title = "Gateway Operations",
                 lastPreview = "All gateway health probes passed",
+                cwd = MOCK_WORKSPACE_ROOT,
+                gitBranch = "main",
                 updatedAtEpochMs = now - 60_000L,
                 model = "claude-sonnet-4.5",
                 provider = "anthropic",
@@ -937,6 +1190,8 @@ class MockHermesClient(
                 sessionId = "mock-session-2",
                 title = "Kotlin Build & Deploy Audit",
                 lastPreview = "Ready to inspect Gradle toolchain",
+                cwd = MOCK_WORKSPACE_ROOT,
+                gitBranch = "main",
                 updatedAtEpochMs = now - 300_000L,
                 model = "gpt-5.2-codex",
                 provider = "openai",
@@ -949,7 +1204,16 @@ class MockHermesClient(
                     id = "seed-msg-1",
                     sessionId = "mock-session-1",
                     role = ChatRole.ASSISTANT,
-                    content = "Connected to **Offline Demo Sandbox**. Try sending a normal prompt, or type `sudo deploy release` to trigger the M3 Expressive Danger Approval flow.",
+                    content = "Connected to **Offline Demo Sandbox**. Try sending a normal prompt, type `send report file` to test agent attachments, or type `sudo deploy release` to trigger the M3 Expressive Danger Approval flow.",
+                    attachments = listOf(
+                        ChatAttachment(
+                            id = "seed-att-1",
+                            displayName = "summary.csv",
+                            mimeType = "text/csv",
+                            kind = AttachmentKind.FILE,
+                            remotePath = "$MOCK_WORKSPACE_ROOT/reports/summary.csv",
+                        ),
+                    ),
                     status = MessageStatus.COMPLETE,
                     usage = TokenUsage(inputTokens = 120, outputTokens = 34),
                     createdAtEpochMs = now - 60_000L,

@@ -14,11 +14,13 @@ import moe.okay.hermes_master.core.model.ApprovalMode
 import moe.okay.hermes_master.core.model.ChatMessage
 import moe.okay.hermes_master.core.model.ComposerAttachment
 import moe.okay.hermes_master.core.model.ConnectionState
+import moe.okay.hermes_master.core.model.DownloadedFilePayload
 import moe.okay.hermes_master.core.model.HermesUserPreferences
 import moe.okay.hermes_master.core.model.OutgoingAttachmentPayload
 import moe.okay.hermes_master.core.model.PendingApproval
 import moe.okay.hermes_master.core.model.SessionSummary
 import moe.okay.hermes_master.core.model.SlashCommandItem
+import moe.okay.hermes_master.core.model.WorkspaceFileTextPreview
 import moe.okay.hermes_master.core.storage.AttachmentReader
 import moe.okay.hermes_master.data.hermes.HermesRepository
 import moe.okay.hermes_master.data.hermes.SessionOrdering
@@ -345,8 +347,33 @@ class ChatViewModel(
         localControls.update { it.copy(errorBanner = message) }
     }
 
-    suspend fun loadRemoteMediaBytes(remotePath: String): ByteArray? =
-        repository.activeClient.value.fetchRemoteMediaBytes(remotePath).getOrNull()
+    fun reportActionNotice(message: String) {
+        localControls.update { it.copy(slashOutputNotice = message) }
+    }
+
+    suspend fun loadRemoteMediaBytes(remotePath: String, sessionId: String? = null): ByteArray? =
+        repository.activeClient.value.fetchRemoteMediaBytes(
+            remotePath = remotePath,
+            sessionId = sessionId ?: uiState.value.activeSessionId,
+        ).getOrNull()
+
+    suspend fun downloadRemoteFile(
+        remotePath: String,
+        sessionId: String? = null,
+    ): Result<DownloadedFilePayload> =
+        repository.activeClient.value.downloadRemoteFile(
+            remotePath = remotePath,
+            sessionId = sessionId ?: uiState.value.activeSessionId,
+        )
+
+    suspend fun readRemoteTextPreview(
+        remotePath: String,
+        sessionId: String? = null,
+    ): Result<WorkspaceFileTextPreview> =
+        repository.activeClient.value.readWorkspaceFileText(
+            path = remotePath,
+            sessionId = sessionId ?: uiState.value.activeSessionId,
+        )
 
     fun sendPromptWithPayloads(
         rawText: String,

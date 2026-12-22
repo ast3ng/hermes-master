@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import moe.okay.hermes_master.R
+import moe.okay.hermes_master.core.designsystem.components.HermesCompactSpinner
 import moe.okay.hermes_master.core.designsystem.icon.HermesIcons
 import moe.okay.hermes_master.core.model.AttachmentKind
 import moe.okay.hermes_master.core.model.ChatAttachment
@@ -253,8 +254,12 @@ private fun ComposerFileAttachmentChip(
 @Composable
 fun MessageAttachmentsStrip(
     attachments: List<ChatAttachment>,
-    onLoadRemoteMedia: suspend (String) -> ByteArray?,
+    sessionId: String? = null,
+    busyAttachmentKeys: Set<String> = emptySet(),
+    onLoadRemoteMedia: suspend (String, String?) -> ByteArray?,
     onImageClick: (ChatAttachment, Bitmap?) -> Unit,
+    onFileClick: (ChatAttachment) -> Unit = {},
+    onDownloadAttachment: (ChatAttachment) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val images = attachments.filter { it.kind == AttachmentKind.IMAGE }
@@ -272,6 +277,7 @@ fun MessageAttachmentsStrip(
                 images.forEach { image ->
                     MessageImageThumbnail(
                         attachment = image,
+                        sessionId = sessionId,
                         onLoadRemoteMedia = onLoadRemoteMedia,
                         onClick = { bmp -> onImageClick(image, bmp) },
                     )
@@ -285,14 +291,19 @@ fun MessageAttachmentsStrip(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 files.forEach { file ->
+                    val busyKey = file.remotePath ?: file.localUri ?: file.id
+                    val isBusy = busyKey in busyAttachmentKeys
                     Surface(
+                        onClick = { onFileClick(file) },
+                        enabled = !isBusy,
                         shape = MaterialTheme.shapes.small,
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         contentColor = MaterialTheme.colorScheme.onSurface,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                        modifier = Modifier.widthIn(min = 160.dp, max = 320.dp),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -300,9 +311,9 @@ fun MessageAttachmentsStrip(
                                 imageVector = attachmentFileIcon(file.mimeType, file.displayName),
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(20.dp),
                             )
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = file.displayName,
                                     style = MaterialTheme.typography.labelLarge,
@@ -318,6 +329,24 @@ fun MessageAttachmentsStrip(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { onDownloadAttachment(file) },
+                                enabled = !isBusy,
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                if (isBusy) {
+                                    HermesCompactSpinner(
+                                        size = 16.dp,
+                                        contentDescription = stringResource(R.string.attach_download_a11y, file.displayName),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = HermesIcons.Download,
+                                        contentDescription = stringResource(R.string.attach_download_a11y, file.displayName),
+                                        modifier = Modifier.size(18.dp),
                                     )
                                 }
                             }
@@ -338,7 +367,8 @@ private sealed interface RemoteBitmapState {
 @Composable
 private fun MessageImageThumbnail(
     attachment: ChatAttachment,
-    onLoadRemoteMedia: suspend (String) -> ByteArray?,
+    sessionId: String?,
+    onLoadRemoteMedia: suspend (String, String?) -> ByteArray?,
     onClick: (Bitmap?) -> Unit,
 ) {
     val context = LocalContext.current
@@ -346,6 +376,7 @@ private fun MessageImageThumbnail(
         initialValue = RemoteBitmapState.Loading,
         attachment.localUri,
         attachment.remotePath,
+        sessionId,
     ) {
         val local = attachment.localUri
         if (!local.isNullOrBlank()) {
@@ -357,12 +388,12 @@ private fun MessageImageThumbnail(
         }
         val remote = attachment.remotePath
         if (!remote.isNullOrBlank()) {
-            val cacheKey = "remote:$remote"
+            val cacheKey = "remote:${sessionId.orEmpty()}:$remote"
             AttachmentBitmapCache.get(cacheKey)?.let {
                 value = RemoteBitmapState.Loaded(it)
                 return@produceState
             }
-            val bytes = runCatching { onLoadRemoteMedia(remote) }.getOrNull()
+            val bytes = runCatching { onLoadRemoteMedia(remote, sessionId) }.getOrNull()
             if (bytes != null) {
                 val decoded = AttachmentReader.decodeSampledBitmapFromBytes(bytes, maxSidePx = 1024)
                 if (decoded != null) {
@@ -399,7 +430,10 @@ private fun MessageImageThumbnail(
 
             RemoteBitmapState.Loading -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                    HermesCompactSpinner(
+                        size = 24.dp,
+                        contentDescription = stringResource(R.string.attach_remote_loading),
+                    )
                 }
             }
 
@@ -435,14 +469,34 @@ private fun MessageImageThumbnail(
 fun ImagePreviewDialog(
     attachment: ChatAttachment,
     initialBitmap: Bitmap?,
+    sessionId: String? = null,
+    isBusy: Boolean = false,
+    onLoadRemoteMedia: suspend (String, String?) -> ByteArray? = { _, _ -> null },
+    onSaveImage: () -> Unit = {},
+    onShareImage: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    val fullBitmap by produceState<Bitmap?>(initialValue = initialBitmap, attachment.localUri) {
+    val fullBitmap by produceState<Bitmap?>(
+        initialValue = initialBitmap,
+        attachment.localUri,
+        attachment.remotePath,
+        sessionId,
+    ) {
         val local = attachment.localUri
         if (!local.isNullOrBlank()) {
             AttachmentReader.decodeLocalThumbnail(context, local, maxSidePx = 2048)?.let {
                 value = it
+                return@produceState
+            }
+        }
+        val remote = attachment.remotePath
+        if (value == null && !remote.isNullOrBlank()) {
+            val bytes = runCatching { onLoadRemoteMedia(remote, sessionId) }.getOrNull()
+            if (bytes != null) {
+                AttachmentReader.decodeSampledBitmapFromBytes(bytes, maxSidePx = 2048)?.let {
+                    value = it
+                }
             }
         }
     }
@@ -465,7 +519,14 @@ fun ImagePreviewDialog(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 12.dp, vertical = 64.dp),
+                        .padding(horizontal = 12.dp, vertical = 72.dp),
+                )
+            } else {
+                HermesCompactSpinner(
+                    size = 28.dp,
+                    color = Color.White,
+                    contentDescription = stringResource(R.string.attach_remote_loading),
+                    modifier = Modifier.align(Alignment.Center),
                 )
             }
 
@@ -475,7 +536,7 @@ fun ImagePreviewDialog(
                     .align(Alignment.TopCenter)
                     .padding(horizontal = 16.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
                     text = attachment.displayName,
@@ -485,6 +546,46 @@ fun ImagePreviewDialog(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                IconButton(
+                    onClick = onSaveImage,
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape),
+                    colors = IconButtonDefaults.iconButtonColors(
+                        containerColor = Color.White.copy(alpha = 0.16f),
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    if (isBusy) {
+                        HermesCompactSpinner(
+                            size = 18.dp,
+                            color = Color.White,
+                            contentDescription = stringResource(R.string.attach_save_downloads),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = HermesIcons.Download,
+                            contentDescription = stringResource(R.string.attach_save_downloads),
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onShareImage,
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape),
+                    colors = IconButtonDefaults.iconButtonColors(
+                        containerColor = Color.White.copy(alpha = 0.16f),
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = HermesIcons.Share,
+                        contentDescription = stringResource(R.string.attach_share_action),
+                    )
+                }
                 IconButton(
                     onClick = onDismiss,
                     modifier = Modifier
@@ -511,16 +612,24 @@ private fun attachmentFileIcon(mimeType: String, displayName: String): ImageVect
     return when {
         lowerMime == "application/pdf" || lowerName.endsWith(".pdf") -> HermesIcons.PictureAsPdf
         lowerMime.startsWith("audio/") -> HermesIcons.AudioFile
+        lowerMime.startsWith("video/") ||
+            lowerName.endsWith(".mp4") ||
+            lowerName.endsWith(".webm") ||
+            lowerName.endsWith(".mov") ||
+            lowerName.endsWith(".mkv") -> HermesIcons.VideoFile
         lowerMime.contains("zip") ||
             lowerMime.contains("tar") ||
             lowerMime.contains("gzip") ||
             lowerName.endsWith(".zip") ||
-            lowerName.endsWith(".tar.gz") -> HermesIcons.FolderZip
+            lowerName.endsWith(".tar.gz") ||
+            lowerName.endsWith(".7z") -> HermesIcons.FolderZip
         lowerMime.startsWith("text/") ||
             lowerMime.contains("json") ||
+            lowerMime.contains("yaml") ||
+            lowerMime.contains("xml") ||
             lowerName.endsWith(".md") ||
             lowerName.endsWith(".kt") ||
             lowerName.endsWith(".py") -> HermesIcons.Document
-        else -> HermesIcons.Document
+        else -> HermesIcons.InsertDriveFile
     }
 }

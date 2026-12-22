@@ -24,6 +24,12 @@ sealed interface HermesRoute : NavKey {
     data class Terminal(val terminalId: String? = null) : HermesRoute
 
     @Serializable
+    data class WorkspaceFiles(
+        val initialPath: String? = null,
+        val sessionId: String? = null,
+    ) : HermesRoute
+
+    @Serializable
     data object Settings : HermesRoute
 
     @Serializable

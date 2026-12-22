@@ -29,6 +29,7 @@ val HermesNavSavedStateConfiguration: SavedStateConfiguration = SavedStateConfig
             subclass(HermesRoute.Skills::class)
             subclass(HermesRoute.Mcp::class)
             subclass(HermesRoute.Terminal::class)
+            subclass(HermesRoute.WorkspaceFiles::class)
             subclass(HermesRoute.Settings::class)
             subclass(HermesRoute.NodeDiagnostics::class)
             subclass(HermesRoute.DesignSystemGallery::class)
@@ -52,6 +53,7 @@ object HermesBackStackController {
             is HermesRoute.Terminal -> HermesTopLevelTab.Terminal
             HermesRoute.Settings,
             is HermesRoute.NodeDiagnostics,
+            is HermesRoute.WorkspaceFiles,
             HermesRoute.DesignSystemGallery,
             -> HermesTopLevelTab.Chat
         }
@@ -60,6 +62,7 @@ object HermesBackStackController {
         when (currentRoute(backStack)) {
             HermesRoute.Settings,
             is HermesRoute.NodeDiagnostics,
+            is HermesRoute.WorkspaceFiles,
             HermesRoute.DesignSystemGallery,
             -> false
             else -> true
@@ -98,6 +101,17 @@ object HermesBackStackController {
 
     fun openDiagnostics(backStack: MutableList<NavKey>, nodeId: String? = null) {
         val target = HermesRoute.NodeDiagnostics(nodeId = nodeId)
+        if (backStack.lastOrNull() != target) {
+            backStack.add(target)
+        }
+    }
+
+    fun openWorkspaceFiles(
+        backStack: MutableList<NavKey>,
+        initialPath: String? = null,
+        sessionId: String? = null,
+    ) {
+        val target = HermesRoute.WorkspaceFiles(initialPath = initialPath, sessionId = sessionId)
         if (backStack.lastOrNull() != target) {
             backStack.add(target)
         }

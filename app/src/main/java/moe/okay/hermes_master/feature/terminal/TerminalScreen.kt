@@ -82,6 +82,7 @@ import moe.okay.hermes_master.hermesViewModelFactory
 @Composable
 fun TerminalRoute(
     container: AppContainer,
+    onOpenWorkspaceFiles: (String?) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val terminalViewModel: TerminalViewModel = viewModel(
@@ -96,6 +97,7 @@ fun TerminalRoute(
     TerminalScreen(
         uiState = uiState,
         onReopen = terminalViewModel::ensureOpened,
+        onOpenWorkspaceFiles = { onOpenWorkspaceFiles(uiState.meta?.cwd) },
         onSubmitCommand = terminalViewModel::submitCommand,
         onCtrlC = terminalViewModel::sendCtrlC,
         onTab = terminalViewModel::sendTab,
@@ -136,6 +138,7 @@ fun TerminalScreen(
     onKillProcess: (String) -> Unit,
     onDismissBanner: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenWorkspaceFiles: () -> Unit = {},
 ) {
     val adaptiveInfo = currentWindowAdaptiveInfoV2()
     val showInlineProcessPane = adaptiveInfo.windowSizeClass.isWidthAtLeastBreakpoint(
@@ -181,6 +184,12 @@ fun TerminalScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = onOpenWorkspaceFiles) {
+                        Icon(
+                            imageVector = HermesIcons.FolderOpen,
+                            contentDescription = stringResource(R.string.files_open_terminal_files),
+                        )
+                    }
                     IconButton(
                         onClick = onReopen,
                         enabled = !uiState.isConnecting,
