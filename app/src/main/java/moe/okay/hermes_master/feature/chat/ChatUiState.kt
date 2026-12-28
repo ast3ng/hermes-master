@@ -41,6 +41,7 @@ data class ChatUiState(
     val submittingApprovalKeys: Set<String> = emptySet(),
     val mutatingSessionIds: Set<String> = emptySet(),
     val isBootstrapping: Boolean = false,
+    val isRefreshingSessions: Boolean = false,
     val openingSessionId: String? = null,
     val isCreatingSession: Boolean = false,
     val isSendingPrompt: Boolean = false,
@@ -56,6 +57,9 @@ data class ChatUiState(
 
     val isAwaitingFirstAssistantToken: Boolean
         get() = isStreaming && messages.lastOrNull()?.role == ChatRole.USER
+
+    val runningSessionCount: Int
+        get() = sessions.count { it.running }
 
     val hasTopBarActivity: Boolean
         get() = openingSessionId != null ||

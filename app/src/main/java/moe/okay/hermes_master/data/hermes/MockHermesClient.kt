@@ -293,8 +293,21 @@ class MockHermesClient(
             text.contains("deploy", ignoreCase = true) ||
             text.contains("migrate", ignoreCase = true)
 
+        val submitTs = nowMs()
         _sessions.update { list ->
-            list.map { if (it.sessionId == sessionId) it.copy(running = true) else it }
+            val updated = list.map {
+                if (it.sessionId == sessionId) {
+                    it.copy(
+                        running = true,
+                        waitingForInput = false,
+                        runningSinceEpochMs = it.runningSinceEpochMs.takeIf { ts -> ts > 0L } ?: submitTs,
+                        updatedAtEpochMs = maxOf(it.updatedAtEpochMs, submitTs),
+                    )
+                } else {
+                    it
+                }
+            }
+            SessionOrdering.sortForDisplay(updated)
         }
         val job = scope.launch {
             if (stepDelayMs > 0) delay(stepDelayMs)
@@ -392,7 +405,14 @@ class MockHermesClient(
                             )
                         }
                         _sessions.update { list ->
-                            list.map { if (it.sessionId == sessionId) it.copy(running = false) else it }
+                            val updated = list.map {
+                                if (it.sessionId == sessionId) {
+                                    it.copy(running = false, waitingForInput = false, runningSinceEpochMs = 0L)
+                                } else {
+                                    it
+                                }
+                            }
+                            SessionOrdering.sortForDisplay(updated)
                         }
                         return@launch
                     }
@@ -464,7 +484,13 @@ class MockHermesClient(
             _sessions.update { list ->
                 val updated = list.map {
                     if (it.sessionId == sessionId) {
-                        it.copy(running = false, lastPreview = previewSource.take(48), updatedAtEpochMs = nowMs())
+                        it.copy(
+                            running = false,
+                            waitingForInput = false,
+                            runningSinceEpochMs = 0L,
+                            lastPreview = previewSource.take(48),
+                            updatedAtEpochMs = maxOf(it.updatedAtEpochMs, nowMs()),
+                        )
                     } else {
                         it
                     }
@@ -564,7 +590,14 @@ class MockHermesClient(
         }
         _pendingApprovals.update { list -> list.filterNot { it.sessionId == sessionId } }
         _sessions.update { list ->
-            list.map { if (it.sessionId == sessionId) it.copy(running = false) else it }
+            val updated = list.map {
+                if (it.sessionId == sessionId) {
+                    it.copy(running = false, waitingForInput = false, runningSinceEpochMs = 0L)
+                } else {
+                    it
+                }
+            }
+            SessionOrdering.sortForDisplay(updated)
         }
         _messagesBySession.update { map ->
             val updated = map[sessionId].orEmpty().map { msg ->
@@ -1182,6 +1215,7 @@ class MockHermesClient(
                 lastPreview = "All gateway health probes passed",
                 cwd = MOCK_WORKSPACE_ROOT,
                 gitBranch = "main",
+                startedAtEpochMs = now - 600_000L,
                 updatedAtEpochMs = now - 60_000L,
                 model = "claude-sonnet-4.5",
                 provider = "anthropic",
@@ -1192,6 +1226,7 @@ class MockHermesClient(
                 lastPreview = "Ready to inspect Gradle toolchain",
                 cwd = MOCK_WORKSPACE_ROOT,
                 gitBranch = "main",
+                startedAtEpochMs = now - 900_000L,
                 updatedAtEpochMs = now - 300_000L,
                 model = "gpt-5.2-codex",
                 provider = "openai",

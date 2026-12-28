@@ -50,6 +50,7 @@ private data class LocalChatControls(
     val isUploadingAttachments: Boolean = false,
     val openingSessionId: String? = null,
     val isCreatingSession: Boolean = false,
+    val isRefreshingSessions: Boolean = false,
     val isSendingPrompt: Boolean = false,
     val isSwitchingNode: Boolean = false,
 )
@@ -110,8 +111,22 @@ class ChatViewModel(
         } else {
             emptyList()
         }
-        val activeSession = snap.sessions.firstOrNull { it.sessionId == resolvedSessionId }
         val activeApprovals = snap.pendingApprovals.filter { it.isActionable() }
+        val waitingApprovalSessionIds = activeApprovals
+            .mapNotNull { it.sessionId.takeIf(String::isNotBlank) }
+            .toSet()
+        val enrichedSessions = if (waitingApprovalSessionIds.isEmpty()) {
+            snap.sessions
+        } else {
+            snap.sessions.map { session ->
+                if (session.sessionId in waitingApprovalSessionIds && !session.waitingForInput) {
+                    session.copy(waitingForInput = true)
+                } else {
+                    session
+                }
+            }
+        }
+        val activeSession = enrichedSessions.firstOrNull { it.sessionId == resolvedSessionId }
         val sessionApprovals = activeApprovals.filter {
             resolvedSessionId == null || it.sessionId == resolvedSessionId || it.sessionId.isBlank()
         }
@@ -126,7 +141,7 @@ class ChatViewModel(
             nodes = prefs.nodes,
             activeNode = prefs.activeNode,
             useMockMode = prefs.useMockMode,
-            sessions = snap.sessions,
+            sessions = enrichedSessions,
             activeSessionId = resolvedSessionId,
             activeSession = activeSession,
             messages = messages,
@@ -145,6 +160,7 @@ class ChatViewModel(
             submittingApprovalKeys = local.submittingApprovalKeys,
             mutatingSessionIds = local.mutatingSessionIds,
             isBootstrapping = snap.isBootstrapping,
+            isRefreshingSessions = local.isRefreshingSessions,
             openingSessionId = local.openingSessionId ?: snap.loadingSessionId,
             isCreatingSession = local.isCreatingSession,
             isSendingPrompt = local.isSendingPrompt,
@@ -168,6 +184,18 @@ class ChatViewModel(
         viewModelScope.launch {
             localControls.update { it.copy(errorBanner = null) }
             repository.connectActiveNode()
+        }
+    }
+
+    fun refreshSessions() {
+        if (localControls.value.isRefreshingSessions) return
+        viewModelScope.launch {
+            localControls.update { it.copy(isRefreshingSessions = true) }
+            try {
+                repository.activeClient.value.refreshSessions()
+            } finally {
+                localControls.update { it.copy(isRefreshingSessions = false) }
+            }
         }
     }
 

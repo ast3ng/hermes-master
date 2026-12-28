@@ -162,6 +162,7 @@ fun ChatRoute(
         uiState = uiState,
         onSelectSession = chatViewModel::selectSession,
         onCreateSession = { chatViewModel.createSession() },
+        onRefreshSessions = chatViewModel::refreshSessions,
         onTogglePinSession = chatViewModel::togglePinSession,
         onDeleteSession = chatViewModel::deleteSession,
         onSelectNode = chatViewModel::selectNode,
@@ -215,6 +216,7 @@ fun ChatScreen(
     onOpenSettings: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     modifier: Modifier = Modifier,
+    onRefreshSessions: () -> Unit = {},
     onToggleSessionYolo: (Boolean, String) -> Unit = { _, _ -> },
     onSelectApprovalMode: (ApprovalMode, String) -> Unit = { _, _ -> },
     onAddAttachments: (List<ComposerAttachment>, String) -> Unit = { _, _ -> },
@@ -256,6 +258,12 @@ fun ChatScreen(
     var showApprovalPolicySheet by rememberSaveable { mutableStateOf(false) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(isCompact, drawerState.currentValue) {
+        if (isCompact && drawerState.currentValue == DrawerValue.Open) {
+            onRefreshSessions()
+        }
+    }
 
     val handlePickedUris: (List<android.net.Uri>) -> Unit = { uris ->
         if (uris.isNotEmpty()) {
@@ -391,10 +399,12 @@ fun ChatScreen(
                         activeSessionId = uiState.activeSessionId,
                         mutatingSessionIds = uiState.mutatingSessionIds,
                         isCreatingSession = uiState.isCreatingSession,
+                        isRefreshingSessions = uiState.isRefreshingSessions,
                         openingSessionId = uiState.openingSessionId,
                         isLoadingSessions = uiState.isBootstrapping ||
                             uiState.connectionState is ConnectionState.Connecting ||
                             uiState.connectionState is ConnectionState.Handshaking,
+                        onRefreshSessions = onRefreshSessions,
                         onSelectSession = { sid ->
                             onSelectSession(sid)
                             scope.launch { drawerState.close() }
@@ -443,10 +453,12 @@ fun ChatScreen(
                             activeSessionId = uiState.activeSessionId,
                             mutatingSessionIds = uiState.mutatingSessionIds,
                             isCreatingSession = uiState.isCreatingSession,
+                            isRefreshingSessions = uiState.isRefreshingSessions,
                             openingSessionId = uiState.openingSessionId,
                             isLoadingSessions = uiState.isBootstrapping ||
                                 uiState.connectionState is ConnectionState.Connecting ||
                                 uiState.connectionState is ConnectionState.Handshaking,
+                            onRefreshSessions = onRefreshSessions,
                             onSelectSession = onSelectSession,
                             onCreateSession = onCreateSession,
                             onTogglePinSession = onTogglePinSession,
@@ -830,10 +842,20 @@ private fun ChatDetailScaffold(
                 navigationIcon = {
                     if (showDrawerMenu) {
                         IconButton(onClick = onOpenDrawer) {
-                            Icon(
-                                imageVector = HermesIcons.Menu,
-                                contentDescription = stringResource(R.string.nav_sessions_drawer),
-                            )
+                            BadgedBox(
+                                badge = {
+                                    if (uiState.runningSessionCount > 0) {
+                                        Badge {
+                                            Text(uiState.runningSessionCount.toString())
+                                        }
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = HermesIcons.Menu,
+                                    contentDescription = stringResource(R.string.nav_sessions_drawer),
+                                )
+                            }
                         }
                     }
                 },

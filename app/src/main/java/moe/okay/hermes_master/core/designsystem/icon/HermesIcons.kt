@@ -150,6 +150,7 @@ object HermesIcons {
 
     val Connected: ImageVector = Icons.Rounded.CheckCircle
     val Connecting: ImageVector = Icons.Rounded.Sync
+    val Refresh: ImageVector = Icons.Rounded.Refresh
     val Reconnecting: ImageVector = Icons.Rounded.Refresh
     val Offline: ImageVector = Icons.Rounded.CloudOff
     val AuthError: ImageVector = Icons.Rounded.Key

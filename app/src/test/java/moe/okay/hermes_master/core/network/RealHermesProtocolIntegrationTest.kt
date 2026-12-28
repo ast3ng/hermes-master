@@ -1873,6 +1873,129 @@ class RealHermesProtocolIntegrationTest {
         client.disconnect()
     }
 
+    @Test
+    fun realClient_multiRunningSessions_activeListOverlayStableOrderAndBackgroundUnread(): Unit = runBlocking {
+        val okHttp = HermesOkHttpFactory.create()
+        val vault = InMemoryCredentialVault()
+        val client = RealHermesClient(
+            okHttpClient = okHttp,
+            credentialVault = vault,
+            appScope = clientScope,
+        )
+        val refreshTick = AtomicInteger(0)
+        var socketRef: WebSocket? = null
+
+        server.enqueue(
+            MockResponse.Builder()
+                .setHeader("Sec-WebSocket-Protocol", "hermes-gateway-v1")
+                .webSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            socketRef = webSocket
+                            webSocket.send(
+                                """{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"heartbeat":false,"resumed_handshake":true,"session_authority":true,"replay_epoch":"ep-multi","version":"2026.12.0"}}}""",
+                            )
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(code, reason)
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            val json = HermesJsonRpcCodec.wireJson.parseToJsonElement(text).jsonObject
+                            val method = json["method"]?.jsonPrimitive?.content ?: return
+                            val id = json["id"]?.jsonPrimitive?.content ?: return
+                            val params = json["params"]?.jsonObject ?: buildJsonObject {}
+                            when (method) {
+                                "client.hello" -> webSocket.send(
+                                    """{"jsonrpc":"2.0","id":"$id","result":{"capabilities_result":{"server_requests":["approval"]},"per_session_replay":[],"open_requests":[]}}""",
+                                )
+                                "runtime.describe" -> webSocket.send(
+                                    """{"jsonrpc":"2.0","id":"$id","result":{"version":"2026.12.0"}}""",
+                                )
+                                "session.list" -> {
+                                    val scope = params["scope"]?.jsonPrimitive?.content
+                                    if (scope == "live") {
+                                        val tick = refreshTick.incrementAndGet()
+                                        val aActive = if (tick % 2 == 1) 5000.0 else 9000.0
+                                        val bActive = if (tick % 2 == 1) 8000.0 else 4000.0
+                                        webSocket.send(
+                                            """{"jsonrpc":"2.0","id":"$id","result":{"scope":"live","sessions":[{"session_id":"s-run-a","title":"Run A","source":"gui","running":true,"started_at":2000.0,"last_active_at":$aActive},{"session_id":"s-run-b","title":"Run B","source":"gui","running":true,"started_at":1500.0,"last_active_at":$bActive}]}}""",
+                                        )
+                                    } else {
+                                        webSocket.send(
+                                            """{"jsonrpc":"2.0","id":"$id","result":{"scope":"stored","sessions":[{"session_id":"s-idle","title":"Idle Chat","source":"gui","last_active_at":3000.0}]}}""",
+                                        )
+                                    }
+                                }
+                                "session.active_list" -> webSocket.send(
+                                    """{"jsonrpc":"2.0","id":"$id","result":{"sessions":[{"id":"s-run-a","session_key":"s-run-a","title":"Run A","status":"working","started_at":2000.0,"last_active":5000.0},{"id":"s-run-b","session_key":"s-run-b","title":"Run B","status":"waiting","started_at":1500.0,"last_active":8000.0},{"id":"s-old-active","session_key":"s-old-active","title":"Old Active Worker","status":"working","started_at":1000.0,"last_active":4500.0}]}}""",
+                                )
+                                "inbox.list" -> webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{"items":[],"unread_count":0}}""")
+                                "commands.catalog" -> webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{"categories":[]}}""")
+                                "session.resume" -> {
+                                    val reqSid = params["session_id"]?.jsonPrimitive?.content ?: "s-run-b"
+                                    val reqTitle = if (reqSid == "s-run-b") "Run B" else "Run A"
+                                    webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"session_id":"$reqSid","stored_session_id":"$reqSid","messages":[],"message_count":0,"running":true,"authority_epoch":1,"replay_epoch":"ep-multi","last_sequence":1,"subscription_id":"sub-$reqSid","revision":1,"execution_generation":1,"pending":[],"prompts":[],"info":{"title":"$reqTitle","source":"gui","running":true}}}""",
+                                    )
+                                }
+                            }
+                        }
+                    },
+                )
+                .build(),
+        )
+
+        val node = GatewayNodeConfig(
+            id = "test-multi-run-node",
+            name = "Multi Run Gateway",
+            baseUrl = server.url("/").toString(),
+            kind = NodeKind.LOCAL_LOOPBACK,
+            authMode = GatewayAuthMode.NONE,
+        )
+
+        withTimeout(6_000L) {
+            client.connect(node = node, profile = "default")
+            client.connectionState.first { it is ConnectionState.Ready }
+            val loaded = client.sessions.first { list ->
+                list.any { it.sessionId == "s-old-active" && it.running } &&
+                    list.any { it.sessionId == "s-run-b" && it.running && it.waitingForInput }
+            }
+            val initialRunningOrder = loaded.filter { it.running }.map { it.sessionId }
+            assertEquals(listOf("s-run-b", "s-run-a", "s-old-active"), initialRunningOrder)
+
+            // Trigger sessions.changed with alternating last_active_at between s-run-a and s-run-b.
+            socketRef?.send(
+                """{"jsonrpc":"2.0","method":"event","params":{"type":"sessions.changed","payload":{"profile":"default"}}}""",
+            )
+            while (refreshTick.get() < 2) {
+                kotlinx.coroutines.delay(25L)
+            }
+            kotlinx.coroutines.delay(150L)
+
+            val afterRefreshOrder = client.sessions.value.filter { it.running }.map { it.sessionId }
+            assertEquals(initialRunningOrder, afterRefreshOrder)
+
+            // Completing background session s-old-active keeps s-run-a and s-run-b running and marks s-old-active unread.
+            socketRef?.send(
+                """{"jsonrpc":"2.0","method":"event","params":{"type":"message.complete","session_id":"s-old-active","seq":10,"replay_epoch":"ep-multi","payload":{"turn_id":"t-old-1","text":"Done Old","status":"complete"}}}""",
+            )
+            val settled = client.sessions.first { list ->
+                list.firstOrNull { it.sessionId == "s-old-active" }?.running == false
+            }
+            val runB = settled.first { it.sessionId == "s-run-b" }
+            val runA = settled.first { it.sessionId == "s-run-a" }
+            val oldActive = settled.first { it.sessionId == "s-old-active" }
+            assertFalse(oldActive.running)
+            assertTrue(oldActive.unread)
+            assertTrue(runA.running)
+            assertTrue(runB.running)
+        }
+
+        client.disconnect()
+    }
+
     private class ConcurrentMapHolder {
         private val map = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
         operator fun get(key: String): Boolean? = map[key]
