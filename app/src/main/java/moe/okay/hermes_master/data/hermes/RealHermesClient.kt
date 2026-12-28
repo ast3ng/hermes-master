@@ -622,6 +622,146 @@ class RealHermesClient(
         sessionId: String,
         text: String,
         attachments: List<OutgoingAttachmentPayload>,
+    ): Result<Unit> = sendPromptInternal(sessionId, text, attachments, legacyTruncate = null)
+
+    override suspend fun rewindToMessage(
+        sessionId: String,
+        targetMessageId: String,
+    ): Result<String> = runCatching {
+        val isRunning = _sessions.value.firstOrNull { it.sessionId == sessionId }?.running == true
+        val hasStreaming = _messagesBySession.value[sessionId]?.any { it.status == MessageStatus.STREAMING } == true
+        if (isRunning || hasStreaming) {
+            throw IllegalStateException("Stop the active response before rewinding")
+        }
+        if (sessionId !in subscribedSessions) {
+            val openError = openSessionInternal(sessionId, persistSelection = true).exceptionOrNull()
+            if (openError != null) throw openError
+        }
+        val messages = _messagesBySession.value[sessionId].orEmpty()
+        val targetIdx = messages.indexOfFirst { it.id == targetMessageId }
+        if (targetIdx < 0 || messages[targetIdx].role != ChatRole.USER) {
+            throw IllegalArgumentException("Target user message not found")
+        }
+        val targetMessage = messages[targetIdx]
+        val originalText = targetMessage.content
+        val userOrdinal = messages.take(targetIdx).count { it.role == ChatRole.USER }
+        val totalUserTurns = messages.count { it.role == ChatRole.USER }
+        val isCanonical = (wsClient.connectionState.value as? ConnectionState.Ready)?.sessionAuthority == true
+
+        if (isCanonical) {
+            val targetRowId = targetMessage.rowId
+                ?: resolveDurableUserRowId(sessionId, originalText, userOrdinal)
+                ?: throw IllegalStateException(
+                    "This message is not persisted yet; wait a moment or reopen the session and try again",
+                )
+            val updatedRevision = mutateRewindOverWebSocketWithRetry(sessionId, targetRowId)
+            val remaining = messages.take(targetIdx)
+            val newPreview = remaining.lastOrNull { it.content.isNotBlank() }?.content?.take(80).orEmpty()
+            _messagesBySession.update { it + (sessionId to remaining) }
+            approvalStateMachine.reconcileSessionApprovals(sessionId, emptySet())
+            _sessions.update { list ->
+                list.map {
+                    if (it.sessionId == sessionId) {
+                        it.copy(
+                            revision = updatedRevision ?: it.revision,
+                            running = false,
+                            waitingForInput = false,
+                            runningSinceEpochMs = 0L,
+                            lastPreview = newPreview,
+                        )
+                    } else {
+                        it
+                    }
+                }
+            }
+        } else {
+            val turnsToUndo = (totalUserTurns - userOrdinal).coerceAtLeast(1)
+            repeat(turnsToUndo) {
+                wsClient.callRpc(
+                    method = "session.undo",
+                    params = buildJsonObject { put("session_id", sessionId) },
+                )
+            }
+            val remaining = messages.take(targetIdx)
+            val newPreview = remaining.lastOrNull { it.content.isNotBlank() }?.content?.take(80).orEmpty()
+            _messagesBySession.update { it + (sessionId to remaining) }
+            approvalStateMachine.reconcileSessionApprovals(sessionId, emptySet())
+            _sessions.update { list ->
+                list.map {
+                    if (it.sessionId == sessionId) {
+                        it.copy(
+                            running = false,
+                            waitingForInput = false,
+                            runningSinceEpochMs = 0L,
+                            lastPreview = newPreview,
+                        )
+                    } else {
+                        it
+                    }
+                }
+            }
+        }
+        syncWsTurnActive()
+        originalText
+    }
+
+    override suspend fun editAndResendMessage(
+        sessionId: String,
+        targetMessageId: String,
+        newText: String,
+        attachments: List<OutgoingAttachmentPayload>,
+    ): Result<Unit> = runCatching {
+        val isRunning = _sessions.value.firstOrNull { it.sessionId == sessionId }?.running == true
+        val hasStreaming = _messagesBySession.value[sessionId]?.any { it.status == MessageStatus.STREAMING } == true
+        if (isRunning || hasStreaming) {
+            throw IllegalStateException("Stop the active response before editing")
+        }
+        if (newText.trim().isEmpty() && attachments.isEmpty()) {
+            throw IllegalArgumentException("Message cannot be empty")
+        }
+        val isCanonical = (wsClient.connectionState.value as? ConnectionState.Ready)?.sessionAuthority == true
+        if (isCanonical) {
+            rewindToMessage(sessionId, targetMessageId).getOrThrow()
+            sendPrompt(sessionId, newText.trim(), attachments).getOrThrow()
+        } else {
+            if (sessionId !in subscribedSessions) {
+                val openError = openSessionInternal(sessionId, persistSelection = true).exceptionOrNull()
+                if (openError != null) throw openError
+            }
+            val previousMessages = _messagesBySession.value[sessionId].orEmpty()
+            val targetIdx = previousMessages.indexOfFirst { it.id == targetMessageId }
+            if (targetIdx < 0 || previousMessages[targetIdx].role != ChatRole.USER) {
+                throw IllegalArgumentException("Target user message not found")
+            }
+            val targetMessage = previousMessages[targetIdx]
+            val userOrdinal = previousMessages.take(targetIdx).count { it.role == ChatRole.USER }
+            val totalUserTurns = previousMessages.count { it.role == ChatRole.USER }
+            val targetRowId = targetMessage.rowId
+                ?: resolveDurableUserRowId(sessionId, targetMessage.content, userOrdinal)
+            _messagesBySession.update { it + (sessionId to previousMessages.take(targetIdx)) }
+            val sendRes = sendPromptInternal(
+                sessionId = sessionId,
+                text = newText.trim(),
+                attachments = attachments,
+                legacyTruncate = LegacyTruncateParams(
+                    rowId = targetRowId,
+                    userOrdinal = userOrdinal,
+                    isEmptyCut = userOrdinal == 0,
+                    isDeepCut = userOrdinal < totalUserTurns - 1,
+                ),
+            )
+            if (sendRes.isFailure) {
+                _messagesBySession.update { it + (sessionId to previousMessages) }
+                sendRes.getOrThrow()
+            }
+        }
+    }
+
+    private suspend fun sendPromptInternal(
+        sessionId: String,
+        text: String,
+        attachments: List<OutgoingAttachmentPayload>,
+        legacyTruncate: LegacyTruncateParams?,
     ): Result<Unit> = runCatching {
         if (sessionId !in subscribedSessions) {
             val openError = openSessionInternal(sessionId, persistSelection = true).exceptionOrNull()
@@ -776,6 +916,13 @@ class RealHermesClient(
             put("session_id", sessionId)
             put("text", wireText)
             put("submission_id", UUID.randomUUID().toString())
+            if (legacyTruncate != null) {
+                put("confirm_truncate", true)
+                put("truncate_before_user_ordinal", legacyTruncate.userOrdinal)
+                legacyTruncate.rowId?.let { put("truncate_before_row_id", it) }
+                if (legacyTruncate.isEmptyCut) put("confirm_empty_truncate", true)
+                if (legacyTruncate.isDeepCut) put("confirm_deep_truncate", true)
+            }
             if (isCanonical && canonicalImages.isNotEmpty()) {
                 putJsonArray("attachments") {
                     canonicalImages.forEach { (path, mime) ->
@@ -789,6 +936,15 @@ class RealHermesClient(
         }
         try {
             val res = wsClient.callRpc("prompt.submit", params) as? JsonObject
+            val submittedUserRowId = res?.long("user_row_id")?.takeIf { it > 0L }
+            if (submittedUserRowId != null) {
+                _messagesBySession.update { map ->
+                    val list = map[sessionId].orEmpty().map { msg ->
+                        if (msg.id == userMsg.id) msg.copy(rowId = submittedUserRowId) else msg
+                    }
+                    map + (sessionId to list)
+                }
+            }
             val nextGen = res?.long("execution_generation")
             if (nextGen != null) {
                 _sessions.update { list ->
@@ -2223,6 +2379,13 @@ class RealHermesClient(
                 var resolvedReplyPreview = finalContent
                 val errorReason = event.payload.str("error") ?: event.payload.str("failure_reason")
                 val completeContentArray = event.payload["content"] as? JsonArray
+                val persistedTurn = event.payload["persisted_turn"] as? JsonObject
+                val persistedUserRowId = persistedTurn?.long("user_row_id")?.takeIf { it > 0L }
+                    ?: (persistedTurn?.get("user_row_ids") as? JsonArray)
+                        ?.firstOrNull()
+                        ?.let { (it as? JsonPrimitive)?.longOrNull }
+                        ?.takeIf { it > 0L }
+                val persistedAssistantRowId = persistedTurn?.long("final_assistant_row_id")?.takeIf { it > 0L }
                 updateStreamingAssistant(sid, turnId) { msg ->
                     val cleanedTools = msg.toolCalls.filterNot { it.status == ToolCallStatus.GENERATING }
                     val rawMerged = finalContent.ifEmpty { msg.content }
@@ -2243,7 +2406,25 @@ class RealHermesClient(
                         status = finalStatus,
                         usage = usage ?: msg.usage,
                         errorMessage = errorReason,
+                        rowId = persistedAssistantRowId ?: msg.rowId,
                     )
+                }
+                if (persistedUserRowId != null) {
+                    _messagesBySession.update { map ->
+                        val current = map[sid].orEmpty()
+                        val assistantIdx = current.indexOfLast { it.turnId == turnId && it.role == ChatRole.ASSISTANT }
+                        val searchLimit = if (assistantIdx >= 0) assistantIdx else current.size
+                        val userIdx = (searchLimit - 1 downTo 0).firstOrNull { idx ->
+                            current[idx].role == ChatRole.USER && current[idx].rowId == null
+                        }
+                        if (userIdx != null) {
+                            val updated = current.toMutableList()
+                            updated[userIdx] = updated[userIdx].copy(rowId = persistedUserRowId)
+                            map + (sid to updated)
+                        } else {
+                            map
+                        }
+                    }
                 }
                 val sessionTitle = resolveSessionTitle(sid)
                 when (finalStatus) {
@@ -2752,6 +2933,7 @@ class RealHermesClient(
                             content = noticeText,
                             status = MessageStatus.COMPLETE,
                             createdAtEpochMs = createdMs,
+                            rowId = rowId,
                         ),
                     )
                 }
@@ -2822,6 +3004,7 @@ class RealHermesClient(
                                 attachments = parsedAttachments,
                                 status = MessageStatus.COMPLETE,
                                 createdAtEpochMs = createdMs,
+                                rowId = rowId,
                             ),
                         )
                     }
@@ -2873,6 +3056,7 @@ class RealHermesClient(
                                 attachments = parsedAttachments,
                                 status = MessageStatus.COMPLETE,
                                 createdAtEpochMs = createdMs,
+                                rowId = rowId,
                             ),
                         )
                         activeAssistantIdx = result.lastIndex
@@ -3482,6 +3666,87 @@ class RealHermesClient(
             }
         }
         error("Session delete conflicted after retry")
+    }
+
+    private data class LegacyTruncateParams(
+        val rowId: Long?,
+        val userOrdinal: Int,
+        val isEmptyCut: Boolean,
+        val isDeepCut: Boolean,
+    )
+
+    private suspend fun resolveDurableUserRowId(
+        sessionId: String,
+        sourceText: String,
+        expectedUserOrdinal: Int,
+    ): Long? = runCatching {
+        val res = wsClient.callRpc(
+            method = "session.history",
+            params = buildJsonObject { put("session_id", sessionId) },
+        ) as? JsonObject ?: return@runCatching null
+        val rows = res["messages"] as? JsonArray ?: return@runCatching null
+        val durableUsers = rows.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            if (obj.str("role") != "user") return@mapNotNull null
+            if (!obj.str("display_kind").isNullOrBlank()) return@mapNotNull null
+            val rowId = obj.long("row_id")?.takeIf { it > 0L } ?: return@mapNotNull null
+            val (cleanedText, _) = parseHistoryAttachmentsAndText(
+                rawText = extractTranscriptText(obj),
+                contentArray = obj["content"] as? JsonArray,
+            )
+            rowId to cleanedText.trim()
+        }
+        val wanted = sourceText.trim()
+        if (wanted.isEmpty()) {
+            return@runCatching durableUsers.getOrNull(expectedUserOrdinal)?.first
+        }
+        val matches = durableUsers.filter { (_, text) -> text == wanted }
+        when {
+            matches.size == 1 -> matches.first().first
+            matches.size > 1 &&
+                expectedUserOrdinal in durableUsers.indices &&
+                durableUsers[expectedUserOrdinal].second == wanted -> durableUsers[expectedUserOrdinal].first
+            matches.size > 1 &&
+                expectedUserOrdinal >= durableUsers.lastIndex &&
+                durableUsers.lastOrNull()?.second == wanted -> durableUsers.lastOrNull()?.first
+            else -> null
+        }
+    }.getOrNull()
+
+    private suspend fun mutateRewindOverWebSocketWithRetry(
+        sessionId: String,
+        targetRowId: Long,
+    ): Long? {
+        repeat(2) { attempt ->
+            val existing = _sessions.value.firstOrNull { it.sessionId == sessionId }
+            val result = runCatching {
+                wsClient.callRpc(
+                    method = "session.mutate",
+                    params = buildJsonObject {
+                        put("session_id", sessionId)
+                        put("request_id", UUID.randomUUID().toString())
+                        put("expected_revision", existing?.revision ?: 0L)
+                        put("expected_generation", existing?.executionGeneration ?: 0L)
+                        put("operation", "rewind")
+                        put("payload", buildJsonObject { put("target_message_id", targetRowId) })
+                    },
+                ) as? JsonObject
+            }
+            if (result.isSuccess) {
+                return result.getOrNull()?.long("revision")
+            }
+            val err = result.exceptionOrNull()!!
+            val msg = err.message.orEmpty()
+            val isRetryableConflict = attempt == 0 && (
+                msg.contains("revision_conflict", ignoreCase = true) ||
+                    msg.contains("stale_generation", ignoreCase = true)
+                )
+            if (!isRetryableConflict) {
+                throw err
+            }
+            openSessionInternal(sessionId, persistSelection = false, omitMessages = true).getOrThrow()
+        }
+        error("Session rewind conflicted after retry")
     }
 
     private suspend fun mutateDeleteOverWebSocket(

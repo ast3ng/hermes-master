@@ -6,15 +6,19 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -25,7 +29,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -36,17 +39,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import moe.okay.hermes_master.R
-import moe.okay.hermes_master.core.designsystem.components.HermesComposerFloatingToolbar
 import moe.okay.hermes_master.core.designsystem.components.HermesMorphSendStopButton
 import moe.okay.hermes_master.core.designsystem.icon.HermesIcons
 import moe.okay.hermes_master.core.designsystem.theme.HermesMotion
 import moe.okay.hermes_master.core.designsystem.theme.HermesTheme
 import moe.okay.hermes_master.core.model.ComposerAttachment
 import moe.okay.hermes_master.core.model.SlashCommandItem
+import moe.okay.hermes_master.feature.chat.EditingMessageTarget
 import moe.okay.hermes_master.feature.chat.SlashCommandHelper
 
 @Composable
@@ -64,6 +68,8 @@ fun ChatComposerBar(
     pendingAttachments: List<ComposerAttachment> = emptyList(),
     isUploadingAttachments: Boolean = false,
     isBusy: Boolean = isUploadingAttachments,
+    editingMessage: EditingMessageTarget? = null,
+    onCancelEdit: () -> Unit = {},
     onPickImages: () -> Unit = {},
     onPickFiles: () -> Unit = {},
     onRemoveAttachment: (String) -> Unit = {},
@@ -71,6 +77,7 @@ fun ChatComposerBar(
     val currentText = textFieldState.text.toString()
     val hasInput = currentText.isNotBlank()
     val canSend = (hasInput || pendingAttachments.isNotEmpty()) && !isBusy
+    val isEditing = editingMessage != null
     var showAttachMenu by remember { mutableStateOf(false) }
 
     Column(
@@ -174,120 +181,201 @@ fun ChatComposerBar(
             )
         }
 
-        Row(
+        Surface(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedTextField(
-                state = textFieldState,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(vertical = 4.dp),
-                shape = MaterialTheme.shapes.large,
-                lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 4),
-                placeholder = {
-                    Text(
-                        text = stringResource(R.string.composer_placeholder),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (isEditing) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                } else {
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
                 },
-            )
-
-            HermesComposerFloatingToolbar(
-                expanded = true,
-                leadingContent = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box {
+            ),
+            tonalElevation = 2.dp,
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                AnimatedVisibility(
+                    visible = isEditing,
+                    enter = fadeIn(HermesMotion.fastEffectsSpec()) + expandVertically(HermesMotion.fastSpatialSpec()),
+                    exit = fadeOut(HermesMotion.fastEffectsSpec()) + shrinkVertically(HermesMotion.fastSpatialSpec()),
+                ) {
+                    val target = editingMessage
+                    if (target != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f))
+                                .padding(start = 14.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = HermesIcons.Edit,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = if (target.affectedMessageCount > 0) {
+                                    stringResource(
+                                        R.string.chat_edit_mode_banner_with_count,
+                                        target.affectedMessageCount,
+                                    )
+                                } else {
+                                    stringResource(R.string.chat_edit_mode_banner)
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
                             IconButton(
-                                onClick = { showAttachMenu = true },
-                                enabled = !isUploadingAttachments,
+                                onClick = onCancelEdit,
+                                modifier = Modifier.size(48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HermesIcons.Close,
+                                    contentDescription = stringResource(R.string.chat_edit_cancel_a11y),
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                BasicTextField(
+                    state = textFieldState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                        color = MaterialTheme.colorScheme.onSurface,
+                    ),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 6),
+                    decorator = { innerTextField ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 28.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (currentText.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.composer_placeholder),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            innerTextField()
+                        }
+                    },
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 6.dp, end = 8.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box {
+                        IconButton(
+                            onClick = { showAttachMenu = true },
+                            enabled = !isUploadingAttachments,
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                        ) {
+                            Icon(
+                                imageVector = HermesIcons.AttachFile,
+                                contentDescription = stringResource(R.string.action_attach),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showAttachMenu,
+                            onDismissRequest = { showAttachMenu = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.attach_menu_photos)) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = HermesIcons.Image,
+                                        contentDescription = null,
+                                    )
+                                },
+                                onClick = {
+                                    showAttachMenu = false
+                                    onPickImages()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.attach_menu_files)) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = HermesIcons.Document,
+                                        contentDescription = null,
+                                    )
+                                },
+                                onClick = {
+                                    showAttachMenu = false
+                                    onPickFiles()
+                                },
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onToggleSlashPalette,
+                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                    ) {
+                        Icon(
+                            imageVector = HermesIcons.SlashCommand,
+                            contentDescription = stringResource(R.string.action_slash_commands),
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (isStreaming && hasInput && !isEditing) {
+                            FilledTonalIconButton(
+                                onClick = {
+                                    val prompt = textFieldState.text.toString()
+                                    textFieldState.setTextAndPlaceCursorAtEnd("")
+                                    onSteer(prompt)
+                                },
                                 modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                             ) {
                                 Icon(
-                                    imageVector = HermesIcons.AttachFile,
-                                    contentDescription = stringResource(R.string.action_attach),
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = showAttachMenu,
-                                onDismissRequest = { showAttachMenu = false },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.attach_menu_photos)) },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = HermesIcons.Image,
-                                            contentDescription = null,
-                                        )
-                                    },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        onPickImages()
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.attach_menu_files)) },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = HermesIcons.Document,
-                                            contentDescription = null,
-                                        )
-                                    },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        onPickFiles()
-                                    },
+                                    imageVector = HermesIcons.Steer,
+                                    contentDescription = stringResource(R.string.chat_steer_action),
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = onToggleSlashPalette,
-                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                        ) {
-                            Icon(
-                                imageVector = HermesIcons.SlashCommand,
-                                contentDescription = stringResource(R.string.action_slash_commands),
-                            )
-                        }
-                    }
-                },
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (isStreaming && hasInput) {
-                        FilledTonalIconButton(
-                            onClick = {
+
+                        HermesMorphSendStopButton(
+                            isStreaming = isStreaming && !isEditing,
+                            enabled = canSend,
+                            isBusy = isBusy,
+                            onSend = {
                                 val prompt = textFieldState.text.toString()
-                                textFieldState.setTextAndPlaceCursorAtEnd("")
-                                onSteer(prompt)
+                                if (isEditing || pendingAttachments.isNotEmpty()) {
+                                    onSend(prompt)
+                                } else if (prompt.isNotBlank()) {
+                                    textFieldState.setTextAndPlaceCursorAtEnd("")
+                                    onSend(prompt)
+                                }
                             },
-                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                        ) {
-                            Icon(
-                                imageVector = HermesIcons.Steer,
-                                contentDescription = stringResource(R.string.chat_steer_action),
-                            )
-                        }
+                            onStop = onStop,
+                        )
                     }
-                    HermesMorphSendStopButton(
-                        isStreaming = isStreaming,
-                        enabled = canSend,
-                        isBusy = isBusy,
-                        onSend = {
-                            val prompt = textFieldState.text.toString()
-                            if (pendingAttachments.isNotEmpty()) {
-                                onSend(prompt)
-                            } else if (prompt.isNotBlank()) {
-                                textFieldState.setTextAndPlaceCursorAtEnd("")
-                                onSend(prompt)
-                            }
-                        },
-                        onStop = onStop,
-                    )
                 }
             }
         }

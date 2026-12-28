@@ -53,6 +53,8 @@ private data class LocalChatControls(
     val isRefreshingSessions: Boolean = false,
     val isSendingPrompt: Boolean = false,
     val isSwitchingNode: Boolean = false,
+    val editingMessage: EditingMessageTarget? = null,
+    val isRewinding: Boolean = false,
 )
 
 class ChatViewModel(
@@ -166,6 +168,8 @@ class ChatViewModel(
             isSendingPrompt = local.isSendingPrompt,
             isInterrupting = resolvedSessionId != null && resolvedSessionId in local.interruptingSessionIds,
             isSwitchingNode = local.isSwitchingNode,
+            editingMessage = local.editingMessage,
+            isRewinding = local.isRewinding,
             sessionTokenTotals = messages.accumulateTokenUsage(),
         )
     }.stateIn(
@@ -201,7 +205,14 @@ class ChatViewModel(
 
     fun selectNode(nodeId: String) {
         viewModelScope.launch {
-            localControls.update { it.copy(errorBanner = null, showSlashPalette = false, isSwitchingNode = true) }
+            localControls.update {
+                it.copy(
+                    errorBanner = null,
+                    showSlashPalette = false,
+                    editingMessage = null,
+                    isSwitchingNode = true,
+                )
+            }
             try {
                 repository.switchNode(nodeId)
             } finally {
@@ -212,7 +223,14 @@ class ChatViewModel(
 
     fun setMockMode(enabled: Boolean) {
         viewModelScope.launch {
-            localControls.update { it.copy(errorBanner = null, showSlashPalette = false, isSwitchingNode = true) }
+            localControls.update {
+                it.copy(
+                    errorBanner = null,
+                    showSlashPalette = false,
+                    editingMessage = null,
+                    isSwitchingNode = true,
+                )
+            }
             try {
                 repository.setMockMode(enabled)
             } finally {
@@ -224,7 +242,9 @@ class ChatViewModel(
     fun createSession(title: String? = null) {
         if (localControls.value.isCreatingSession) return
         viewModelScope.launch {
-            localControls.update { it.copy(errorBanner = null, isCreatingSession = true) }
+            localControls.update {
+                it.copy(errorBanner = null, editingMessage = null, isCreatingSession = true)
+            }
             try {
                 repository.activeClient.value.createSession(title)
                     .onFailure { err ->
@@ -239,7 +259,9 @@ class ChatViewModel(
     fun selectSession(sessionId: String) {
         if (sessionId == repository.activeClient.value.activeSessionId.value) return
         viewModelScope.launch {
-            localControls.update { it.copy(errorBanner = null, openingSessionId = sessionId) }
+            localControls.update {
+                it.copy(errorBanner = null, editingMessage = null, openingSessionId = sessionId)
+            }
             try {
                 repository.activeClient.value.openSession(sessionId)
                     .onFailure { err ->
@@ -341,6 +363,141 @@ class ChatViewModel(
 
     fun dismissNotice() {
         localControls.update { it.copy(slashOutputNotice = null, errorBanner = null) }
+    }
+
+    fun startEditingMessage(messageId: String): String? {
+        if (uiState.value.isStreaming || localControls.value.isRewinding) return null
+        val messages = uiState.value.messages
+        val idx = messages.indexOfFirst { it.id == messageId && it.role == moe.okay.hermes_master.core.model.ChatRole.USER }
+        if (idx < 0) return null
+        val msg = messages[idx]
+        val affected = (messages.size - idx - 1).coerceAtLeast(0)
+        localControls.update {
+            it.copy(
+                editingMessage = EditingMessageTarget(
+                    messageId = msg.id,
+                    originalText = msg.content,
+                    affectedMessageCount = affected,
+                ),
+                errorBanner = null,
+            )
+        }
+        return msg.content
+    }
+
+    fun cancelEditingMessage() {
+        localControls.update { it.copy(editingMessage = null) }
+    }
+
+    fun rewindToMessage(messageId: String, onRestoredText: (String) -> Unit) {
+        if (uiState.value.isStreaming || localControls.value.isRewinding) return
+        val sessionId = uiState.value.activeSessionId ?: return
+        localControls.update { it.copy(isRewinding = true, editingMessage = null, errorBanner = null) }
+        viewModelScope.launch {
+            try {
+                repository.activeClient.value.rewindToMessage(sessionId, messageId)
+                    .onSuccess { restoredText -> onRestoredText(restoredText) }
+                    .onFailure { err ->
+                        localControls.update {
+                            it.copy(errorBanner = err.message ?: "Failed to rewind message")
+                        }
+                    }
+            } finally {
+                localControls.update { it.copy(isRewinding = false) }
+            }
+        }
+    }
+
+    fun submitEditedMessage(
+        rawText: String,
+        payloads: List<OutgoingAttachmentPayload> = emptyList(),
+        onSentSuccess: () -> Unit = {},
+    ) {
+        val target = localControls.value.editingMessage ?: return
+        val sessionId = uiState.value.activeSessionId ?: return
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty() && payloads.isEmpty()) return
+        if (uiState.value.isStreaming || localControls.value.isRewinding) return
+
+        localControls.update {
+            it.copy(
+                isRewinding = true,
+                isSendingPrompt = true,
+                isUploadingAttachments = payloads.isNotEmpty(),
+                showSlashPalette = false,
+                errorBanner = null,
+            )
+        }
+        viewModelScope.launch {
+            try {
+                repository.activeClient.value.editAndResendMessage(
+                    sessionId = sessionId,
+                    targetMessageId = target.messageId,
+                    newText = trimmed,
+                    attachments = payloads,
+                ).onSuccess {
+                    localControls.update {
+                        it.copy(
+                            editingMessage = null,
+                            pendingAttachments = emptyList(),
+                        )
+                    }
+                    onSentSuccess()
+                }.onFailure { err ->
+                    localControls.update {
+                        it.copy(errorBanner = err.message ?: "Failed to edit and resend message")
+                    }
+                }
+            } finally {
+                localControls.update {
+                    it.copy(
+                        isRewinding = false,
+                        isSendingPrompt = false,
+                        isUploadingAttachments = false,
+                    )
+                }
+            }
+        }
+    }
+
+    fun regenerateAssistantMessage(assistantMessageId: String) {
+        if (uiState.value.isStreaming || localControls.value.isRewinding) return
+        val sessionId = uiState.value.activeSessionId ?: return
+        val messages = uiState.value.messages
+        val assistantIdx = messages.indexOfFirst {
+            it.id == assistantMessageId && it.role == moe.okay.hermes_master.core.model.ChatRole.ASSISTANT
+        }
+        if (assistantIdx < 0) return
+        val precedingUser = (assistantIdx - 1 downTo 0)
+            .map { messages[it] }
+            .firstOrNull { it.role == moe.okay.hermes_master.core.model.ChatRole.USER }
+            ?: return
+
+        localControls.update {
+            it.copy(
+                isRewinding = true,
+                isSendingPrompt = true,
+                editingMessage = null,
+                errorBanner = null,
+            )
+        }
+        viewModelScope.launch {
+            try {
+                repository.activeClient.value.editAndResendMessage(
+                    sessionId = sessionId,
+                    targetMessageId = precedingUser.id,
+                    newText = precedingUser.content,
+                ).onFailure { err ->
+                    localControls.update {
+                        it.copy(errorBanner = err.message ?: "Failed to regenerate reply")
+                    }
+                }
+            } finally {
+                localControls.update {
+                    it.copy(isRewinding = false, isSendingPrompt = false)
+                }
+            }
+        }
     }
 
     fun addAttachments(items: List<ComposerAttachment>, maxReachedError: String) {

@@ -752,4 +752,65 @@ class ChatWorkbenchEndToEndTest {
             collector.cancelAndJoin()
         }
     }
+
+    @Test
+    fun chatViewModel_editRewindAndRegenerateFlows(): Unit = runBlocking {
+        val collector = testScope.launch { viewModel.uiState.collect {} }
+        try {
+            withTimeout(5_000L) {
+                viewModel.selectNode(HermesUserPreferences.DEFAULT_MOCK_NODE_ID)
+                viewModel.uiState.first { it.connectionState is ConnectionState.Ready && !it.isSwitchingNode }
+                viewModel.createSession("Edit Flow")
+                viewModel.uiState.first { it.activeSession?.title == "Edit Flow" }
+
+                viewModel.sendOrDispatch("Original question")
+                val turn1 = viewModel.uiState.first { state ->
+                    state.messages.size == 2 &&
+                        !state.isStreaming &&
+                        state.messages.last().status == MessageStatus.COMPLETE
+                }
+                val userMsg = turn1.messages.first()
+                val assistantMsg = turn1.messages.last()
+
+                // Start edit -> banner state populates and returns original text
+                val editableText = viewModel.startEditingMessage(userMsg.id)
+                assertEquals("Original question", editableText)
+                val editingState = viewModel.uiState.first { it.editingMessage != null }
+                assertEquals(1, editingState.editingMessage?.affectedMessageCount)
+
+                // Submit edit -> replaces message and clears editingMessage
+                viewModel.submitEditedMessage("Updated question")
+                val turn2 = viewModel.uiState.first { state ->
+                    state.editingMessage == null &&
+                        state.messages.size == 2 &&
+                        state.messages.first().content == "Updated question" &&
+                        !state.isStreaming &&
+                        state.messages.last().status == MessageStatus.COMPLETE
+                }
+                assertEquals("Updated question", turn2.messages.first().content)
+
+                // Regenerate assistant message -> keeps prompt and produces a new assistant message id
+                val oldAssistantId = turn2.messages.last().id
+                viewModel.regenerateAssistantMessage(oldAssistantId)
+                val regen = viewModel.uiState.first { state ->
+                    state.messages.size == 2 &&
+                        !state.isStreaming &&
+                        state.messages.last().id != oldAssistantId &&
+                        state.messages.last().status == MessageStatus.COMPLETE
+                }
+                assertEquals("Updated question", regen.messages.first().content)
+
+                // Rewind removes turn and passes text back to callback
+                var restoredFromCallback: String? = null
+                viewModel.rewindToMessage(regen.messages.first().id) { restoredFromCallback = it }
+                val rewound = viewModel.uiState.first { state ->
+                    !state.isRewinding && state.messages.isEmpty()
+                }
+                assertEquals("Updated question", restoredFromCallback)
+                assertTrue(rewound.messages.isEmpty())
+            }
+        } finally {
+            collector.cancelAndJoin()
+        }
+    }
 }

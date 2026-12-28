@@ -9,8 +9,10 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.MenuOpen
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AudioFile
@@ -62,6 +64,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
@@ -152,6 +155,9 @@ object HermesIcons {
     val Connecting: ImageVector = Icons.Rounded.Sync
     val Refresh: ImageVector = Icons.Rounded.Refresh
     val Reconnecting: ImageVector = Icons.Rounded.Refresh
+    val Replay: ImageVector = Icons.Rounded.Replay
+    val Undo: ImageVector = Icons.AutoMirrored.Rounded.Undo
+    val ArrowDownward: ImageVector = Icons.Rounded.ArrowDownward
     val Offline: ImageVector = Icons.Rounded.CloudOff
     val AuthError: ImageVector = Icons.Rounded.Key
     val Mock: ImageVector = Icons.Rounded.AutoAwesome

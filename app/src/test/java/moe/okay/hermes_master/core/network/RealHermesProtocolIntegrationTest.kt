@@ -1996,6 +1996,245 @@ class RealHermesProtocolIntegrationTest {
         client.disconnect()
     }
 
+    @Test
+    fun realClient_canonicalRewind_preservesRowIdRetriesRevisionConflictAndResends(): Unit = runBlocking {
+        val okHttp = HermesOkHttpFactory.create()
+        val vault = InMemoryCredentialVault()
+        val client = RealHermesClient(
+            okHttpClient = okHttp,
+            credentialVault = vault,
+            appScope = clientScope,
+        )
+
+        val mutateAttempts = AtomicInteger(0)
+        val observedMutateParams = CopyOnWriteArrayList<JsonObject>()
+        val observedSubmits = CopyOnWriteArrayList<JsonObject>()
+        var resumeCount = 0
+
+        server.enqueue(
+            MockResponse.Builder()
+                .setHeader("Sec-WebSocket-Protocol", "hermes-gateway-v1")
+                .webSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send(
+                                """{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"heartbeat":false,"resumed_handshake":true,"session_authority":true,"replay_epoch":"ep-rw","version":"2026.12.0"}}}""",
+                            )
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(code, reason)
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            text.lines().filter { it.isNotBlank() }.forEach { line ->
+                                val req = HermesJsonRpcCodec.wireJson.parseToJsonElement(line).jsonObject
+                                val id = req["id"]?.jsonPrimitive?.content ?: return@forEach
+                                val method = req["method"]?.jsonPrimitive?.content.orEmpty()
+                                val params = req["params"]?.jsonObject ?: buildJsonObject {}
+                                when (method) {
+                                    "client.hello" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"capabilities_result":{"server_requests":["approval"]},"per_session_replay":[],"open_requests":[]}}""",
+                                    )
+                                    "runtime.describe" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"version":"2026.12.0"}}""",
+                                    )
+                                    "session.list" ->
+                                        webSocket.send(
+                                            """{"jsonrpc":"2.0","id":"$id","result":{"scope":"live","sessions":[{"session_id":"s-rw","id":"s-rw","title":"Rewind Chat","running":false,"last_active_at":1700000100.0}]}}""",
+                                        )
+                                    "session.active_list" ->
+                                        webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{"sessions":[]}}""")
+                                    "inbox.list" ->
+                                        webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{"items":[],"unread_count":0}}""")
+                                    "commands.catalog" ->
+                                        webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{"categories":[]}}""")
+                                    "session.resume" -> {
+                                        resumeCount++
+                                        val rev = if (resumeCount == 1) 3 else 4
+                                        val gen = if (resumeCount == 1) 1 else 2
+                                        webSocket.send(
+                                            """{"jsonrpc":"2.0","id":"$id","result":{"session_id":"s-rw","running":false,"revision":$rev,"execution_generation":$gen,"replay_epoch":"ep-rw","last_sequence":1,"messages":[{"role":"user","row_id":11,"content":"Old question"},{"role":"assistant","row_id":12,"content":"Old reply"}],"pending":[],"prompts":[],"info":{"title":"Rewind Chat","model":"m","provider":"p"}}}""",
+                                        )
+                                    }
+                                    "session.mutate" -> {
+                                        observedMutateParams.add(params)
+                                        val attempt = mutateAttempts.incrementAndGet()
+                                        if (attempt == 1) {
+                                            webSocket.send(
+                                                """{"jsonrpc":"2.0","id":"$id","error":{"code":4009,"message":"revision_conflict"}}""",
+                                            )
+                                        } else {
+                                            webSocket.send(
+                                                """{"jsonrpc":"2.0","id":"$id","result":{"session_id":"s-rw","operation":"rewind","revision":5,"rewound_count":2}}""",
+                                            )
+                                        }
+                                    }
+                                    "prompt.submit" -> {
+                                        observedSubmits.add(params)
+                                        webSocket.send(
+                                            """{"jsonrpc":"2.0","id":"$id","result":{"admission_id":"adm-rw","execution_generation":3,"user_row_id":21}}""",
+                                        )
+                                        webSocket.send(
+                                            """{"jsonrpc":"2.0","method":"event","params":{"type":"message.complete","session_id":"s-rw","seq":2,"replay_epoch":"ep-rw","payload":{"turn_id":"t-rw-new","text":"Fresh answer","status":"complete","persisted_turn":{"row_ids":[21,22],"complete":true,"user_row_id":21,"final_assistant_row_id":22}}}}""",
+                                        )
+                                    }
+                                    else ->
+                                        webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{}}""")
+                                }
+                            }
+                        }
+                    },
+                )
+                .build(),
+        )
+
+        val node = GatewayNodeConfig(
+            id = "node-rw",
+            name = "Rewind Test",
+            baseUrl = server.url("/").toString(),
+            kind = NodeKind.LOCAL_LOOPBACK,
+            authMode = GatewayAuthMode.NONE,
+        )
+        withTimeout(5_000L) {
+            client.connect(node, "default")
+            val hydrated = client.messagesBySession.first { it["s-rw"]?.size == 2 }["s-rw"].orEmpty()
+            assertEquals(11L, hydrated[0].rowId)
+            assertEquals(12L, hydrated[1].rowId)
+
+            val restored = client.rewindToMessage("s-rw", hydrated[0].id).getOrThrow()
+            assertEquals("Old question", restored)
+            assertEquals(2, mutateAttempts.get())
+            assertEquals("rewind", observedMutateParams[0]["operation"]?.jsonPrimitive?.content)
+            assertEquals(11L, observedMutateParams[0]["payload"]?.jsonObject?.get("target_message_id")?.jsonPrimitive?.longOrNull)
+            assertEquals(4L, observedMutateParams[1]["expected_revision"]?.jsonPrimitive?.longOrNull)
+            assertEquals(2L, observedMutateParams[1]["expected_generation"]?.jsonPrimitive?.longOrNull)
+            assertTrue(client.messagesBySession.value["s-rw"].orEmpty().isEmpty())
+
+            client.sendPrompt("s-rw", "New question").getOrThrow()
+            val afterNew = client.messagesBySession.first { map ->
+                map["s-rw"]?.lastOrNull()?.status == MessageStatus.COMPLETE &&
+                    map["s-rw"]?.lastOrNull()?.rowId == 22L
+            }["s-rw"].orEmpty()
+            assertEquals(21L, afterNew[0].rowId)
+            assertEquals(22L, afterNew[1].rowId)
+            assertEquals("New question", observedSubmits.single()["text"]?.jsonPrimitive?.content)
+        }
+        client.disconnect()
+    }
+
+    @Test
+    fun realClient_legacyRewindAndEdit_usesUndoAndTruncatingSubmit(): Unit = runBlocking {
+        val okHttp = HermesOkHttpFactory.create()
+        val vault = InMemoryCredentialVault()
+        val client = RealHermesClient(
+            okHttpClient = okHttp,
+            credentialVault = vault,
+            appScope = clientScope,
+        )
+
+        val undoCount = AtomicInteger(0)
+        val observedSubmits = CopyOnWriteArrayList<JsonObject>()
+
+        server.enqueue(
+            MockResponse.Builder()
+                .setHeader("Sec-WebSocket-Protocol", "hermes-gateway-v1")
+                .webSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send(
+                                """{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"heartbeat":false,"resumed_handshake":true,"session_authority":false,"replay_epoch":"ep-leg","version":"2026.10.0"}}}""",
+                            )
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(code, reason)
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            text.lines().filter { it.isNotBlank() }.forEach { line ->
+                                val req = HermesJsonRpcCodec.wireJson.parseToJsonElement(line).jsonObject
+                                val id = req["id"]?.jsonPrimitive?.content ?: return@forEach
+                                val method = req["method"]?.jsonPrimitive?.content.orEmpty()
+                                val params = req["params"]?.jsonObject ?: buildJsonObject {}
+                                when (method) {
+                                    "client.hello" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"capabilities_result":{"server_requests":["approval"]},"per_session_replay":[],"open_requests":[]}}""",
+                                    )
+                                    "runtime.describe" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"version":"2026.10.0"}}""",
+                                    )
+                                    "session.list" ->
+                                        webSocket.send(
+                                            """{"jsonrpc":"2.0","id":"$id","result":{"scope":"live","sessions":[{"session_id":"s-leg","id":"s-leg","title":"Legacy Chat","running":false,"last_active_at":1700000100.0}]}}""",
+                                        )
+                                    "session.active_list" ->
+                                        webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{"sessions":[]}}""")
+                                    "inbox.list" ->
+                                        webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{"items":[],"unread_count":0}}""")
+                                    "commands.catalog" ->
+                                        webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{"categories":[]}}""")
+                                    "session.resume" ->
+                                        webSocket.send(
+                                            """{"jsonrpc":"2.0","id":"$id","result":{"session_id":"s-leg","running":false,"messages":[{"role":"user","row_id":101,"content":"Q1"},{"role":"assistant","row_id":102,"content":"A1"},{"role":"user","row_id":103,"content":"Q2"},{"role":"assistant","row_id":104,"content":"A2"}],"pending":[],"prompts":[],"info":{"title":"Legacy Chat","model":"m","provider":"p"}}}""",
+                                        )
+                                    "session.undo" -> {
+                                        undoCount.incrementAndGet()
+                                        webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{"removed":2}}""")
+                                    }
+                                    "prompt.submit" -> {
+                                        observedSubmits.add(params)
+                                        webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{"ok":true}}""")
+                                        webSocket.send(
+                                            """{"jsonrpc":"2.0","method":"event","params":{"type":"message.complete","session_id":"s-leg","payload":{"turn_id":"t-leg-edit","text":"Edited reply","status":"complete"}}}""",
+                                        )
+                                    }
+                                    else ->
+                                        webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{}}""")
+                                }
+                            }
+                        }
+                    },
+                )
+                .build(),
+        )
+
+        val node = GatewayNodeConfig(
+            id = "node-leg",
+            name = "Legacy Test",
+            baseUrl = server.url("/").toString(),
+            kind = NodeKind.LOCAL_LOOPBACK,
+            authMode = GatewayAuthMode.NONE,
+        )
+        withTimeout(5_000L) {
+            client.connect(node, "default")
+            val msgs = client.messagesBySession.first { it["s-leg"]?.size == 4 }["s-leg"].orEmpty()
+
+            // Edit Q1 (index 0 -> empty cut + deep cut)
+            client.editAndResendMessage("s-leg", msgs[0].id, "Q1 edited").getOrThrow()
+            val submit = observedSubmits.single()
+            assertEquals(true, submit["confirm_truncate"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(101L, submit["truncate_before_row_id"]?.jsonPrimitive?.longOrNull)
+            assertEquals(0L, submit["truncate_before_user_ordinal"]?.jsonPrimitive?.longOrNull)
+            assertEquals(true, submit["confirm_empty_truncate"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, submit["confirm_deep_truncate"]?.jsonPrimitive?.booleanOrNull)
+
+            // Wait for edited reply to settle, then rewind Q1
+            val settled = client.messagesBySession.first { map ->
+                val list = map["s-leg"].orEmpty()
+                list.size == 2 &&
+                    list.first().content == "Q1 edited" &&
+                    list.last().role == ChatRole.ASSISTANT &&
+                    list.last().status == MessageStatus.COMPLETE
+            }["s-leg"].orEmpty()
+            val restored = client.rewindToMessage("s-leg", settled.first().id).getOrThrow()
+            assertEquals("Q1 edited", restored)
+            assertEquals(1, undoCount.get())
+            assertTrue(client.messagesBySession.value["s-leg"].orEmpty().isEmpty())
+        }
+        client.disconnect()
+    }
+
     private class ConcurrentMapHolder {
         private val map = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
         operator fun get(key: String): Boolean? = map[key]

@@ -120,4 +120,58 @@ class MockHermesClientTest {
             assertEquals(TerminalTransportMode.RPC_FALLBACK, mockClient.openTerminal().getOrThrow())
         }
     }
+
+    @Test
+    fun rewindAndEditAndResend_truncatesHistoryAndReplaysTurn(): Unit = runBlocking {
+        withTimeout(5_000L) {
+            mockClient.connect(mockNode, "default")
+            val session = mockClient.createSession("Rewind Test").getOrThrow()
+
+            mockClient.sendPrompt(session.sessionId, "First prompt").getOrThrow()
+            val afterFirst = mockClient.messagesBySession.first { map ->
+                val list = map[session.sessionId].orEmpty()
+                list.size == 2 && list.last().status == MessageStatus.COMPLETE
+            }[session.sessionId].orEmpty()
+            val firstUserId = afterFirst.first().id
+
+            mockClient.sendPrompt(session.sessionId, "Second prompt").getOrThrow()
+            val afterSecond = mockClient.messagesBySession.first { map ->
+                val list = map[session.sessionId].orEmpty()
+                list.size == 4 && list.last().status == MessageStatus.COMPLETE
+            }[session.sessionId].orEmpty()
+            val secondUserId = afterSecond[2].id
+
+            // Rewind to second prompt removes second prompt + second reply and returns text
+            val restored = mockClient.rewindToMessage(session.sessionId, secondUserId).getOrThrow()
+            assertEquals("Second prompt", restored)
+            val afterRewind = mockClient.messagesBySession.value[session.sessionId].orEmpty()
+            assertEquals(2, afterRewind.size)
+            assertEquals(firstUserId, afterRewind.first().id)
+
+            // Edit and resend first prompt replaces full turn and streams a new reply
+            mockClient.editAndResendMessage(session.sessionId, firstUserId, "Edited first prompt").getOrThrow()
+            val afterEdit = mockClient.messagesBySession.first { map ->
+                val list = map[session.sessionId].orEmpty()
+                list.size == 2 &&
+                    list.first().content == "Edited first prompt" &&
+                    list.last().status == MessageStatus.COMPLETE
+            }[session.sessionId].orEmpty()
+            assertEquals("Edited first prompt", afterEdit.first().content)
+            assertTrue(afterEdit.last().rowId != null)
+        }
+    }
+
+    @Test
+    fun rewind_refusesWhileStreaming(): Unit = runBlocking {
+        val slowMock = MockHermesClient(scope = scope, stepDelayMs = 200L)
+        withTimeout(5_000L) {
+            slowMock.connect(mockNode, "default")
+            val session = slowMock.createSession("Busy Rewind Test").getOrThrow()
+            slowMock.sendPrompt(session.sessionId, "Long running turn").getOrThrow()
+            val userMsgId = slowMock.messagesBySession.value[session.sessionId].orEmpty().first().id
+            val result = slowMock.rewindToMessage(session.sessionId, userMsgId)
+            assertTrue(result.isFailure)
+            slowMock.interruptSession(session.sessionId).getOrThrow()
+        }
+    }
 }

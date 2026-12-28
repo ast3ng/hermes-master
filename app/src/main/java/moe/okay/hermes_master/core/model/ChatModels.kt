@@ -88,6 +88,7 @@ data class ChatMessage(
     val statusNote: String? = null,
     val errorMessage: String? = null,
     val createdAtEpochMs: Long = 0L,
+    val rowId: Long? = null,
 )
 
 @Serializable

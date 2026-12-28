@@ -67,14 +67,15 @@ object ChatMarkdownParser {
                 continue
             }
 
-            // 1. Fenced code block (```lang ... ``` or unclosed during live streaming)
-            if (trimmed.startsWith("```")) {
-                val language = trimmed.removePrefix("```").trim().ifEmpty { null }
+            // 1. Fenced code block (```lang ... ``` or ~~~lang ... ~~~, unclosed during live streaming)
+            if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                val fenceMarker = if (trimmed.startsWith("~~~")) "~~~" else "```"
+                val language = trimmed.removePrefix(fenceMarker).trim().ifEmpty { null }
                 val codeLines = mutableListOf<String>()
                 var closed = false
                 i++
                 while (i < lines.size) {
-                    if (lines[i].trim().startsWith("```")) {
+                    if (lines[i].trim().startsWith(fenceMarker)) {
                         closed = true
                         i++
                         break
@@ -150,6 +151,7 @@ object ChatMarkdownParser {
                 val currentTrimmed = current.trim()
                 if (currentTrimmed.isEmpty() ||
                     currentTrimmed.startsWith("```") ||
+                    currentTrimmed.startsWith("~~~") ||
                     headingRegex.matches(currentTrimmed) ||
                     unorderedListRegex.matches(current) ||
                     orderedListRegex.matches(current) ||

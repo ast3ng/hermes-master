@@ -32,7 +32,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -58,25 +60,26 @@ import moe.okay.hermes_master.feature.chat.MarkdownBlock
 fun ChatMarkdownView(
     markdown: String,
     modifier: Modifier = Modifier,
+    onCodeCopied: (() -> Unit)? = null,
 ) {
     val blocks = remember(markdown) { ChatMarkdownParser.parse(markdown) }
     val colorScheme = MaterialTheme.colorScheme
     val extended = HermesTheme.extendedColors
     val inlineCodeFontFamily = HermesTheme.codeTypography.inlineCode.fontFamily ?: FontFamily.Monospace
 
-    SelectionContainer {
-        Column(
-            modifier = modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            blocks.forEach { block ->
-                when (block) {
-                    is MarkdownBlock.Heading -> {
-                        val style = when (block.level) {
-                            1 -> MaterialTheme.typography.titleLarge
-                            2 -> MaterialTheme.typography.titleMedium
-                            else -> MaterialTheme.typography.titleSmall
-                        }
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        blocks.forEach { block ->
+            when (block) {
+                is MarkdownBlock.Heading -> {
+                    val style = when (block.level) {
+                        1 -> MaterialTheme.typography.titleLarge
+                        2 -> MaterialTheme.typography.titleMedium
+                        else -> MaterialTheme.typography.titleSmall
+                    }
+                    SelectionContainer {
                         Text(
                             text = buildInlineAnnotatedString(
                                 text = block.text,
@@ -88,7 +91,9 @@ fun ChatMarkdownView(
                             modifier = Modifier.semantics { heading() },
                         )
                     }
-                    is MarkdownBlock.Paragraph -> {
+                }
+                is MarkdownBlock.Paragraph -> {
+                    SelectionContainer {
                         Text(
                             text = buildInlineAnnotatedString(
                                 text = block.text,
@@ -99,7 +104,9 @@ fun ChatMarkdownView(
                             color = colorScheme.onSurface,
                         )
                     }
-                    is MarkdownBlock.BulletList -> {
+                }
+                is MarkdownBlock.BulletList -> {
+                    SelectionContainer {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             block.items.forEachIndexed { idx, item ->
                                 Row(
@@ -126,17 +133,20 @@ fun ChatMarkdownView(
                             }
                         }
                     }
-                    is MarkdownBlock.CodeBlock -> {
-                        MarkdownCodeBlockCard(
-                            language = block.language,
-                            code = block.code,
-                            isClosed = block.isClosed,
-                            codeSurface = extended.codeSurface,
-                            onCodeSurface = extended.onCodeSurface,
-                            codeBorder = extended.codeBorder,
-                        )
-                    }
-                    is MarkdownBlock.Table -> {
+                }
+                is MarkdownBlock.CodeBlock -> {
+                    MarkdownCodeBlockCard(
+                        language = block.language,
+                        code = block.code,
+                        isClosed = block.isClosed,
+                        codeSurface = extended.codeSurface,
+                        onCodeSurface = extended.onCodeSurface,
+                        codeBorder = extended.codeBorder,
+                        onCopied = onCodeCopied,
+                    )
+                }
+                is MarkdownBlock.Table -> {
+                    SelectionContainer {
                         MarkdownTableCard(
                             headers = block.headers,
                             rows = block.rows,
@@ -157,8 +167,10 @@ private fun MarkdownCodeBlockCard(
     codeSurface: Color,
     onCodeSurface: Color,
     codeBorder: Color,
+    onCopied: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     var copied by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -219,9 +231,11 @@ private fun MarkdownCodeBlockCard(
                         val cm = context.getSystemService(ClipboardManager::class.java)
                         val plainCode = if (AnsiTextParser.containsAnsi(code)) AnsiTextParser.stripAnsi(code) else code
                         cm?.setPrimaryClip(ClipData.newPlainText(language ?: "hermes-code", plainCode))
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         copied = true
+                        onCopied?.invoke()
                     },
-                    modifier = Modifier.defaultMinSize(minHeight = 40.dp),
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                 ) {
                     Icon(
                         imageVector = if (copied) HermesIcons.Check else HermesIcons.Copy,
@@ -244,10 +258,12 @@ private fun MarkdownCodeBlockCard(
                     .horizontalScroll(rememberScrollState())
                     .padding(12.dp),
             ) {
-                Text(
-                    text = highlighted,
-                    style = HermesTheme.codeTypography.codeBlock,
-                )
+                SelectionContainer {
+                    Text(
+                        text = highlighted,
+                        style = HermesTheme.codeTypography.codeBlock,
+                    )
+                }
             }
         }
     }

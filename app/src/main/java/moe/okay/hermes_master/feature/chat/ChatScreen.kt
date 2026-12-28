@@ -1,10 +1,16 @@
 package moe.okay.hermes_master.feature.chat
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,16 +34,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
@@ -51,6 +62,7 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -69,6 +81,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,8 +91,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -89,6 +104,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.window.core.layout.WindowSizeClass
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import moe.okay.hermes_master.AppContainer
@@ -129,7 +145,7 @@ import moe.okay.hermes_master.feature.chat.components.MessageAttachmentsStrip
 import moe.okay.hermes_master.feature.chat.components.NodeSwitcherSection
 import moe.okay.hermes_master.feature.chat.components.SessionListPane
 import moe.okay.hermes_master.feature.chat.components.ThinkingSectionCard
-import moe.okay.hermes_master.feature.chat.components.ToolCallStepCard
+import moe.okay.hermes_master.feature.chat.components.ToolCallGroupSection
 import moe.okay.hermes_master.feature.files.WorkspaceFilePreviewCard
 import moe.okay.hermes_master.feature.files.WorkspaceFilePreviewState
 import moe.okay.hermes_master.hermesViewModelFactory
@@ -184,6 +200,11 @@ fun ChatRoute(
         onReportActionNotice = chatViewModel::reportActionNotice,
         onSetUploadingAttachments = chatViewModel::setUploadingAttachments,
         onSendWithPayloads = chatViewModel::sendPromptWithPayloads,
+        onStartEditMessage = chatViewModel::startEditingMessage,
+        onCancelEditMessage = chatViewModel::cancelEditingMessage,
+        onRewindToMessage = chatViewModel::rewindToMessage,
+        onSubmitEditedMessage = chatViewModel::submitEditedMessage,
+        onRegenerateMessage = chatViewModel::regenerateAssistantMessage,
         onLoadRemoteMedia = chatViewModel::loadRemoteMediaBytes,
         onDownloadRemoteFile = chatViewModel::downloadRemoteFile,
         onReadRemoteTextPreview = chatViewModel::readRemoteTextPreview,
@@ -228,6 +249,13 @@ fun ChatScreen(
         clear()
         onSendPrompt(prompt)
     },
+    onStartEditMessage: (String) -> String? = { null },
+    onCancelEditMessage: () -> Unit = {},
+    onRewindToMessage: (String, (String) -> Unit) -> Unit = { _, _ -> },
+    onSubmitEditedMessage: (String, List<OutgoingAttachmentPayload>, () -> Unit) -> Unit = { _, _, clear ->
+        clear()
+    },
+    onRegenerateMessage: (String) -> Unit = {},
     onLoadRemoteMedia: suspend (String, String?) -> ByteArray? = { _, _ -> null },
     onDownloadRemoteFile: suspend (String, String?) -> Result<DownloadedFilePayload> = { remotePath, _ ->
         Result.failure(UnsupportedOperationException("Download unavailable for $remotePath"))
@@ -341,8 +369,15 @@ fun ChatScreen(
             onDismissNotice = onDismissNotice,
             onSendPrompt = { prompt ->
                 val pending = uiState.pendingAttachments
+                val isEditing = uiState.editingMessage != null
                 if (pending.isEmpty()) {
-                    onSendPrompt(prompt)
+                    if (isEditing) {
+                        onSubmitEditedMessage(prompt, emptyList()) {
+                            composerState.setTextAndPlaceCursorAtEnd("")
+                        }
+                    } else {
+                        onSendPrompt(prompt)
+                    }
                 } else {
                     scope.launch {
                         onSetUploadingAttachments(true)
@@ -359,12 +394,25 @@ fun ChatScreen(
                             }
                             payloads.add(res.getOrThrow())
                         }
-                        onSendWithPayloads(prompt, payloads) {
-                            composerState.setTextAndPlaceCursorAtEnd("")
+                        if (isEditing) {
+                            onSubmitEditedMessage(prompt, payloads) {
+                                composerState.setTextAndPlaceCursorAtEnd("")
+                            }
+                        } else {
+                            onSendWithPayloads(prompt, payloads) {
+                                composerState.setTextAndPlaceCursorAtEnd("")
+                            }
                         }
                     }
                 }
             },
+            onStartEditMessage = onStartEditMessage,
+            onCancelEditMessage = {
+                composerState.setTextAndPlaceCursorAtEnd("")
+                onCancelEditMessage()
+            },
+            onRewindToMessage = onRewindToMessage,
+            onRegenerateMessage = onRegenerateMessage,
             onSteerTurn = onSteerTurn,
             onStopStreaming = onStopStreaming,
             onApprovalDecision = onApprovalDecision,
@@ -645,6 +693,10 @@ private fun ChatDetailScaffold(
     onSteerTurn: (String) -> Unit,
     onStopStreaming: () -> Unit,
     onApprovalDecision: (String, HermesApprovalDecision) -> Unit,
+    onStartEditMessage: (String) -> String? = { null },
+    onCancelEditMessage: () -> Unit = {},
+    onRewindToMessage: (String, (String) -> Unit) -> Unit = { _, _ -> },
+    onRegenerateMessage: (String) -> Unit = {},
     onPickImages: () -> Unit = {},
     onPickFiles: () -> Unit = {},
     onRemoveAttachment: (String) -> Unit = {},
@@ -668,6 +720,8 @@ private fun ChatDetailScaffold(
     var previewFileAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var previewFileState by remember { mutableStateOf<WorkspaceFilePreviewState>(WorkspaceFilePreviewState.Idle) }
     var busyAttachmentKeys by remember { mutableStateOf(emptySet<String>()) }
+    var pendingRollbackMessage by remember { mutableStateOf<Pair<ChatMessage, Int>?>(null) }
+    var pendingRegenerateMessage by remember { mutableStateOf<Pair<ChatMessage, Int>?>(null) }
     val showInlineStatusInTitle = showDrawerMenu || LocalDensity.current.fontScale >= 1.35f
 
     suspend fun resolveAttachmentPayload(attachment: ChatAttachment): Result<DownloadedFilePayload> {
@@ -799,37 +853,50 @@ private fun ChatDetailScaffold(
                 lastVisible.index >= totalItems - 1 ||
                     (
                         lastVisible.index == totalItems - 2 &&
-                            (lastVisible.offset + lastVisible.size) - layoutInfo.viewportEndOffset <= 240
+                            (lastVisible.offset + lastVisible.size) - layoutInfo.viewportEndOffset <= 120
                         )
             }
         }
     }
 
-    val lastMsg = uiState.messages.lastOrNull()
-    val lastTool = lastMsg?.toolCalls?.lastOrNull()
-    val isNewUserMessage = lastMsg?.role == ChatRole.USER
+    var followBottom by remember(uiState.activeSessionId) { mutableStateOf(true) }
+    var forceScrollNonce by remember(uiState.activeSessionId) { mutableIntStateOf(0) }
 
-    LaunchedEffect(uiState.activeSessionId, uiState.messages.isNotEmpty()) {
-        if (!uiState.activeSessionId.isNullOrBlank() && uiState.messages.isNotEmpty()) {
-            val bottomIndex = uiState.messages.size + if (uiState.isAwaitingFirstAssistantToken) 1 else 0
-            listState.scrollToItem(bottomIndex)
+    LaunchedEffect(listState, uiState.activeSessionId) {
+        snapshotFlow {
+            Triple(listState.isScrollInProgress, listState.canScrollForward, isNearBottom)
         }
+            .distinctUntilChanged()
+            .collect { (scrolling, canForward, nearBottom) ->
+                if (scrolling) {
+                    followBottom = !canForward || nearBottom
+                }
+            }
     }
 
+    val lastMsg = uiState.messages.lastOrNull()
+    val lastTool = lastMsg?.toolCalls?.lastOrNull()
+
     LaunchedEffect(
+        uiState.activeSessionId,
+        followBottom,
+        forceScrollNonce,
+        listState.layoutInfo.totalItemsCount,
+        listState.layoutInfo.viewportSize.height,
         uiState.messages.size,
         lastMsg?.id,
         lastMsg?.content?.length ?: 0,
         lastMsg?.reasoningText?.length ?: 0,
         lastMsg?.toolCalls?.size ?: 0,
         lastMsg?.attachments?.size ?: 0,
+        lastTool?.status,
         lastTool?.outputText?.length ?: 0,
         uiState.sessionPendingApprovals.size,
         uiState.isAwaitingFirstAssistantToken,
     ) {
-        if (uiState.messages.isNotEmpty() && (isNewUserMessage || (isNearBottom && !listState.isScrollInProgress))) {
-            val bottomIndex = uiState.messages.size + if (uiState.isAwaitingFirstAssistantToken) 1 else 0
-            listState.scrollToItem(bottomIndex)
+        val total = listState.layoutInfo.totalItemsCount
+        if (followBottom && total > 0 && uiState.messages.isNotEmpty() && !listState.isScrollInProgress) {
+            listState.scrollToItem(index = total - 1, scrollOffset = Int.MAX_VALUE)
         }
     }
 
@@ -1026,14 +1093,25 @@ private fun ChatDetailScaffold(
                         slashSuggestions = uiState.slashSuggestions,
                         onToggleSlashPalette = onToggleSlashPalette,
                         onDismissSlashPalette = onDismissSlashPalette,
-                        onSend = onSendPrompt,
-                        onSteer = onSteerTurn,
+                        onSend = { prompt ->
+                            followBottom = true
+                            forceScrollNonce++
+                            onSendPrompt(prompt)
+                        },
+                        onSteer = { prompt ->
+                            followBottom = true
+                            forceScrollNonce++
+                            onSteerTurn(prompt)
+                        },
                         onStop = onStopStreaming,
                         pendingAttachments = uiState.pendingAttachments,
                         isUploadingAttachments = uiState.isUploadingAttachments,
                         isBusy = uiState.isUploadingAttachments ||
                             uiState.isSendingPrompt ||
-                            uiState.isInterrupting,
+                            uiState.isInterrupting ||
+                            uiState.isRewinding,
+                        editingMessage = uiState.editingMessage,
+                        onCancelEdit = onCancelEditMessage,
                         onPickImages = onPickImages,
                         onPickFiles = onPickFiles,
                         onRemoveAttachment = onRemoveAttachment,
@@ -1153,18 +1231,72 @@ private fun ChatDetailScaffold(
                         }
 
                         uiState.messages.isNotEmpty() -> {
-                            ChatMessagesList(
-                                messages = uiState.messages,
-                                listState = listState,
-                                isAwaitingFirstToken = uiState.isAwaitingFirstAssistantToken,
-                                busyAttachmentKeys = busyAttachmentKeys,
-                                onLoadRemoteMedia = onLoadRemoteMedia,
-                                onImageClick = { attachment, bitmap ->
-                                    previewImage = attachment to bitmap
-                                },
-                                onFileClick = ::openFileAttachment,
-                                onDownloadAttachment = ::launchDownloadToDevice,
-                            )
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                ChatMessagesList(
+                                    messages = uiState.messages,
+                                    listState = listState,
+                                    isAwaitingFirstToken = uiState.isAwaitingFirstAssistantToken,
+                                    isStreaming = uiState.isStreaming,
+                                    isRewinding = uiState.isRewinding,
+                                    busyAttachmentKeys = busyAttachmentKeys,
+                                    onLoadRemoteMedia = onLoadRemoteMedia,
+                                    onImageClick = { attachment, bitmap ->
+                                        previewImage = attachment to bitmap
+                                    },
+                                    onFileClick = ::openFileAttachment,
+                                    onDownloadAttachment = ::launchDownloadToDevice,
+                                    onEditMessage = { msg ->
+                                        val restored = onStartEditMessage(msg.id)
+                                        if (restored != null) {
+                                            composerState.setTextAndPlaceCursorAtEnd(restored)
+                                        }
+                                    },
+                                    onRequestRollback = { msg, followingCount ->
+                                        pendingRollbackMessage = msg to followingCount
+                                    },
+                                    onRequestRegenerate = { msg, followingCount ->
+                                        if (followingCount > 0) {
+                                            pendingRegenerateMessage = msg to followingCount
+                                        } else {
+                                            followBottom = true
+                                            forceScrollNonce++
+                                            onRegenerateMessage(msg.id)
+                                        }
+                                    },
+                                )
+
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = !isNearBottom,
+                                    enter = fadeIn() + scaleIn(initialScale = 0.85f),
+                                    exit = fadeOut() + scaleOut(targetScale = 0.85f),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(end = 16.dp, bottom = 12.dp),
+                                ) {
+                                    SmallFloatingActionButton(
+                                        onClick = {
+                                            followBottom = true
+                                            forceScrollNonce++
+                                            scope.launch {
+                                                val total = listState.layoutInfo.totalItemsCount
+                                                if (total > 0) {
+                                                    listState.animateScrollToItem(total - 1)
+                                                }
+                                            }
+                                        },
+                                        shape = CircleShape,
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        contentColor = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(48.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = HermesIcons.ArrowDownward,
+                                            contentDescription = stringResource(R.string.chat_scroll_to_bottom),
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
+                            }
                         }
 
                         conn is ConnectionState.Connecting ||
@@ -1299,6 +1431,90 @@ private fun ChatDetailScaffold(
         )
     }
 
+    pendingRollbackMessage?.let { (target, followingCount) ->
+        AlertDialog(
+            onDismissRequest = { pendingRollbackMessage = null },
+            title = {
+                Text(
+                    text = stringResource(R.string.chat_rollback_dialog_title),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.chat_rollback_dialog_body, followingCount),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingRollbackMessage = null },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                ) {
+                    Text(stringResource(R.string.common_cancel))
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingRollbackMessage = null
+                        onRewindToMessage(target.id) { restored ->
+                            composerState.setTextAndPlaceCursorAtEnd(restored)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                ) {
+                    Text(stringResource(R.string.chat_rollback_confirm))
+                }
+            },
+        )
+    }
+
+    pendingRegenerateMessage?.let { (target, followingCount) ->
+        AlertDialog(
+            onDismissRequest = { pendingRegenerateMessage = null },
+            title = {
+                Text(
+                    text = stringResource(R.string.chat_regenerate_dialog_title),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.chat_regenerate_dialog_body, followingCount),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingRegenerateMessage = null },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                ) {
+                    Text(stringResource(R.string.common_cancel))
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingRegenerateMessage = null
+                        followBottom = true
+                        forceScrollNonce++
+                        onRegenerateMessage(target.id)
+                    },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                ) {
+                    Text(stringResource(R.string.chat_regenerate_confirm))
+                }
+            },
+        )
+    }
+
     if (previewFileState !is WorkspaceFilePreviewState.Idle) {
         val activeAttachment = previewFileAttachment
         val busyKey = activeAttachment?.let { it.remotePath ?: it.localUri ?: it.id }
@@ -1405,11 +1621,16 @@ private fun ChatMessagesList(
     messages: List<ChatMessage>,
     listState: androidx.compose.foundation.lazy.LazyListState,
     isAwaitingFirstToken: Boolean,
+    isStreaming: Boolean,
+    isRewinding: Boolean,
     busyAttachmentKeys: Set<String>,
     onLoadRemoteMedia: suspend (String, String?) -> ByteArray?,
     onImageClick: (ChatAttachment, Bitmap?) -> Unit,
     onFileClick: (ChatAttachment) -> Unit,
     onDownloadAttachment: (ChatAttachment) -> Unit,
+    onEditMessage: (ChatMessage) -> Unit,
+    onRequestRollback: (ChatMessage, Int) -> Unit,
+    onRequestRegenerate: (ChatMessage, Int) -> Unit,
 ) {
     LazyColumn(
         state = listState,
@@ -1417,14 +1638,23 @@ private fun ChatMessagesList(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        items(messages, key = { it.id }) { msg ->
+        itemsIndexed(messages, key = { _, msg -> msg.id }) { index, msg ->
+            val followingCount = (messages.size - index - 1).coerceAtLeast(0)
+            val hasPrecedingUser = remember(messages, index) {
+                (index - 1 downTo 0).any { messages[it].role == ChatRole.USER }
+            }
             ChatMessageBubble(
                 message = msg,
+                canMutateTurn = !isStreaming && !isRewinding,
+                hasPrecedingUser = hasPrecedingUser,
                 busyAttachmentKeys = busyAttachmentKeys,
                 onLoadRemoteMedia = onLoadRemoteMedia,
                 onImageClick = onImageClick,
                 onFileClick = onFileClick,
                 onDownloadAttachment = onDownloadAttachment,
+                onEditClick = { onEditMessage(msg) },
+                onRollbackClick = { onRequestRollback(msg, followingCount) },
+                onRegenerateClick = { onRequestRegenerate(msg, followingCount) },
             )
         }
         if (isAwaitingFirstToken) {
@@ -1480,11 +1710,16 @@ private fun AwaitingAssistantReplyBubble() {
 @Composable
 private fun ChatMessageBubble(
     message: ChatMessage,
+    canMutateTurn: Boolean,
+    hasPrecedingUser: Boolean,
     busyAttachmentKeys: Set<String>,
     onLoadRemoteMedia: suspend (String, String?) -> ByteArray?,
     onImageClick: (ChatAttachment, Bitmap?) -> Unit,
     onFileClick: (ChatAttachment) -> Unit,
     onDownloadAttachment: (ChatAttachment) -> Unit,
+    onEditClick: () -> Unit,
+    onRollbackClick: () -> Unit,
+    onRegenerateClick: () -> Unit,
 ) {
     val isUser = message.role == ChatRole.USER
     val isSystem = message.role == ChatRole.SYSTEM
@@ -1606,10 +1841,8 @@ private fun ChatMessageBubble(
                     )
                 }
 
-                message.toolCalls.forEachIndexed { index, step ->
-                    key("${message.id}:${step.toolId}:$index") {
-                        ToolCallStepCard(step = step)
-                    }
+                if (message.toolCalls.isNotEmpty()) {
+                    ToolCallGroupSection(steps = message.toolCalls)
                 }
 
                 if (isUser && message.attachments.isNotEmpty()) {
@@ -1626,10 +1859,12 @@ private fun ChatMessageBubble(
 
                 if (message.content.isNotBlank()) {
                     if (isUser) {
-                        Text(
-                            text = message.content,
-                            style = MaterialTheme.typography.bodyLarge,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = message.content,
+                                style = MaterialTheme.typography.bodyLarge,
+                            )
+                        }
                     } else {
                         ChatMarkdownView(markdown = message.content)
                     }
@@ -1675,6 +1910,120 @@ private fun ChatMessageBubble(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+        }
+
+        if (message.status != MessageStatus.STREAMING) {
+            val copyText = if (isUser) {
+                message.content
+            } else {
+                message.content.ifBlank { message.reasoningText.ifBlank { message.errorMessage.orEmpty() } }
+            }
+            val showRow = if (isUser) {
+                true
+            } else {
+                copyText.isNotBlank() || hasPrecedingUser
+            }
+            if (showRow) {
+                MessageActionsRow(
+                    isUser = isUser,
+                    copyText = copyText,
+                    canMutateTurn = canMutateTurn,
+                    showRegenerate = !isUser && hasPrecedingUser,
+                    onEditClick = onEditClick,
+                    onRollbackClick = onRollbackClick,
+                    onRegenerateClick = onRegenerateClick,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MessageActionsRow(
+    isUser: Boolean,
+    copyText: String,
+    canMutateTurn: Boolean,
+    showRegenerate: Boolean,
+    onEditClick: () -> Unit,
+    onRollbackClick: () -> Unit,
+    onRegenerateClick: () -> Unit,
+) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_800L)
+            copied = false
+        }
+    }
+
+    Row(
+        modifier = Modifier.padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (copyText.isNotBlank()) {
+            IconButton(
+                onClick = {
+                    val cm = context.getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newPlainText("hermes-message", copyText))
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    copied = true
+                },
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = if (copied) HermesIcons.Check else HermesIcons.Copy,
+                    contentDescription = stringResource(
+                        if (copied) R.string.chat_code_copied else R.string.chat_msg_copy_a11y,
+                    ),
+                    tint = if (copied) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        if (isUser) {
+            IconButton(
+                onClick = onEditClick,
+                enabled = canMutateTurn,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = HermesIcons.Edit,
+                    contentDescription = stringResource(R.string.chat_msg_edit_a11y),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            IconButton(
+                onClick = onRollbackClick,
+                enabled = canMutateTurn,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = HermesIcons.Undo,
+                    contentDescription = stringResource(R.string.chat_msg_rollback_a11y),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        } else if (showRegenerate) {
+            IconButton(
+                onClick = onRegenerateClick,
+                enabled = canMutateTurn,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = HermesIcons.Replay,
+                    contentDescription = stringResource(R.string.chat_msg_regenerate_a11y),
+                    modifier = Modifier.size(18.dp),
+                )
             }
         }
     }

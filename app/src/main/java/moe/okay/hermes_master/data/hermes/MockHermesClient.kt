@@ -149,6 +149,7 @@ class MockHermesClient(
 
     private val activeTurnJobs = ConcurrentHashMap<String, Job>()
     private val pendingVerdicts = ConcurrentHashMap<String, CompletableDeferred<ApprovalChoice>>()
+    private val nextRowId = java.util.concurrent.atomic.AtomicLong(100L)
     private var simulatedPtyUnavailable = false
 
     override suspend fun connect(node: GatewayNodeConfig, profile: String) {
@@ -236,6 +237,55 @@ class MockHermesClient(
         return Result.success(Unit)
     }
 
+    override suspend fun rewindToMessage(
+        sessionId: String,
+        targetMessageId: String,
+    ): Result<String> = runCatching {
+        if (activeTurnJobs[sessionId]?.isActive == true ||
+            _messagesBySession.value[sessionId]?.any { it.status == MessageStatus.STREAMING } == true
+        ) {
+            throw IllegalStateException("Stop the active response before rewinding")
+        }
+        val messages = _messagesBySession.value[sessionId].orEmpty()
+        val targetIdx = messages.indexOfFirst { it.id == targetMessageId }
+        if (targetIdx < 0 || messages[targetIdx].role != ChatRole.USER) {
+            throw IllegalArgumentException("Target user message not found")
+        }
+        val originalText = messages[targetIdx].content
+        val remaining = messages.take(targetIdx)
+        _messagesBySession.update { it + (sessionId to remaining) }
+        _pendingApprovals.update { list -> list.filterNot { it.sessionId == sessionId } }
+        val newPreview = remaining.lastOrNull { it.content.isNotBlank() }?.content?.take(80).orEmpty()
+        _sessions.update { list ->
+            list.map {
+                if (it.sessionId == sessionId) {
+                    it.copy(
+                        running = false,
+                        waitingForInput = false,
+                        runningSinceEpochMs = 0L,
+                        lastPreview = newPreview,
+                    )
+                } else {
+                    it
+                }
+            }
+        }
+        originalText
+    }
+
+    override suspend fun editAndResendMessage(
+        sessionId: String,
+        targetMessageId: String,
+        newText: String,
+        attachments: List<OutgoingAttachmentPayload>,
+    ): Result<Unit> = runCatching {
+        if (newText.trim().isEmpty() && attachments.isEmpty()) {
+            throw IllegalArgumentException("Message cannot be empty")
+        }
+        rewindToMessage(sessionId, targetMessageId).getOrThrow()
+        sendPrompt(sessionId, newText.trim(), attachments).getOrThrow()
+    }
+
     override suspend fun sendPrompt(
         sessionId: String,
         text: String,
@@ -270,6 +320,7 @@ class MockHermesClient(
             attachments = chatAttachments,
             status = MessageStatus.COMPLETE,
             createdAtEpochMs = nowMs(),
+            rowId = nextRowId.getAndIncrement(),
         )
         appendMessage(sessionId, userMessage)
 
@@ -285,6 +336,7 @@ class MockHermesClient(
                 content = "",
                 status = MessageStatus.STREAMING,
                 createdAtEpochMs = nowMs(),
+                rowId = nextRowId.getAndIncrement(),
             ),
         )
 
@@ -1252,6 +1304,7 @@ class MockHermesClient(
                     status = MessageStatus.COMPLETE,
                     usage = TokenUsage(inputTokens = 120, outputTokens = 34),
                     createdAtEpochMs = now - 60_000L,
+                    rowId = 10L,
                 ),
             ),
         )

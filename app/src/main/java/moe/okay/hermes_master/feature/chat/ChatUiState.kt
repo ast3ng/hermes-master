@@ -17,6 +17,12 @@ import moe.okay.hermes_master.core.model.SessionSummary
 import moe.okay.hermes_master.core.model.SlashCommandItem
 import moe.okay.hermes_master.core.model.TokenUsage
 
+data class EditingMessageTarget(
+    val messageId: String,
+    val originalText: String,
+    val affectedMessageCount: Int,
+)
+
 data class ChatUiState(
     val connectionState: ConnectionState = ConnectionState.Idle,
     val nodes: List<GatewayNodeConfig> = emptyList(),
@@ -47,6 +53,8 @@ data class ChatUiState(
     val isSendingPrompt: Boolean = false,
     val isInterrupting: Boolean = false,
     val isSwitchingNode: Boolean = false,
+    val editingMessage: EditingMessageTarget? = null,
+    val isRewinding: Boolean = false,
     val sessionTokenTotals: TokenUsage = TokenUsage(),
 ) {
     val isSessionYolo: Boolean
@@ -67,6 +75,7 @@ data class ChatUiState(
             isSendingPrompt ||
             isUploadingAttachments ||
             isSwitchingNode ||
+            isRewinding ||
             (isBootstrapping && messages.isNotEmpty())
 }
 

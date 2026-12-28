@@ -66,6 +66,16 @@ interface HermesClient {
         text: String,
         attachments: List<OutgoingAttachmentPayload> = emptyList(),
     ): Result<Unit>
+    suspend fun rewindToMessage(
+        sessionId: String,
+        targetMessageId: String,
+    ): Result<String>
+    suspend fun editAndResendMessage(
+        sessionId: String,
+        targetMessageId: String,
+        newText: String,
+        attachments: List<OutgoingAttachmentPayload> = emptyList(),
+    ): Result<Unit>
     suspend fun fetchRemoteMediaBytes(remotePath: String, sessionId: String? = null): Result<ByteArray>
     suspend fun downloadRemoteFile(remotePath: String, sessionId: String? = null): Result<DownloadedFilePayload>
     suspend fun fetchDefaultWorkspaceCwd(): Result<WorkspaceDefaultCwd>

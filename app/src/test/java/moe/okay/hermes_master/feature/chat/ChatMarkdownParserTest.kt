@@ -67,6 +67,26 @@ class ChatMarkdownParserTest {
     }
 
     @Test
+    fun parse_tildeFencedCodeBlock() {
+        val sample = """
+            Before fence.
+
+            ~~~python
+            print("hello")
+            ~~~
+
+            After fence.
+        """.trimIndent()
+
+        val blocks = ChatMarkdownParser.parse(sample)
+        assertEquals(3, blocks.size)
+        val code = blocks[1] as MarkdownBlock.CodeBlock
+        assertEquals("python", code.language)
+        assertTrue(code.isClosed)
+        assertEquals("""print("hello")""", code.code)
+    }
+
+    @Test
     fun parseInline_extractsBoldItalicAndInlineCode() {
         val spans = ChatMarkdownParser.parseInline("Use **AeadSerializer** with *zero* `TODO` tokens.")
         assertTrue(spans.any { it.kind == InlineSpanKind.BOLD && it.text == "AeadSerializer" })
