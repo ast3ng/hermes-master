@@ -97,7 +97,7 @@ fun InboxRoute(
     val triggeredNotice = stringResource(R.string.inbox_triggered_notice)
 
     LaunchedEffect(Unit) {
-        inboxViewModel.refresh()
+        inboxViewModel.refreshIfStale(force = false)
     }
 
     InboxScreen(
@@ -217,17 +217,10 @@ fun InboxScreen(
                         onClick = onRefresh,
                         enabled = !uiState.isRefreshing,
                     ) {
-                        if (uiState.isRefreshing) {
-                            HermesCompactSpinner(
-                                size = 18.dp,
-                                contentDescription = stringResource(R.string.common_refresh),
-                            )
-                        } else {
-                            Icon(
-                                imageVector = HermesIcons.Reconnecting,
-                                contentDescription = stringResource(R.string.common_refresh),
-                            )
-                        }
+                        Icon(
+                            imageVector = HermesIcons.Reconnecting,
+                            contentDescription = stringResource(R.string.common_refresh),
+                        )
                     }
                 },
             )

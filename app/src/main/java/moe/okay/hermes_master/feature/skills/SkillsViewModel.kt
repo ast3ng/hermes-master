@@ -3,6 +3,8 @@ package moe.okay.hermes_master.feature.skills
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -66,6 +68,7 @@ class SkillsViewModel(
     )
 
     private val localState = MutableStateFlow(LocalSkillsState())
+    private var lastRefreshedAtMs: Long = 0L
 
     private val skillsFlow = repository.activeClient.flatMapLatest { it.skills }
     private val memoryFlow = repository.activeClient.flatMapLatest { it.memoryOverview }
@@ -126,17 +129,36 @@ class SkillsViewModel(
         initialValue = SkillsUiState(),
     )
 
-    fun refresh() {
+    fun refresh() = refreshIfStale(force = true)
+
+    fun refreshIfStale(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && lastRefreshedAtMs > 0L && now - lastRefreshedAtMs < REFRESH_TTL_MS) {
+            return
+        }
+        val showSpinner = force || (uiState.value.allSkills.isEmpty() && uiState.value.memoryOverview.documents.isEmpty())
         viewModelScope.launch {
-            localState.update { it.copy(isRefreshing = true, errorBanner = null) }
+            if (showSpinner) {
+                localState.update { it.copy(isRefreshing = true, errorBanner = null) }
+            }
             try {
                 val client = repository.activeClient.value
-                val skillsRes = client.refreshSkills()
-                val memoryRes = client.refreshMemory()
+                val (skillsRes, memoryRes) = coroutineScope {
+                    val skillsDeferred = async { client.refreshSkills() }
+                    val memoryDeferred = async { client.refreshMemory() }
+                    skillsDeferred.await() to memoryDeferred.await()
+                }
+                if (skillsRes.isSuccess || memoryRes.isSuccess) {
+                    lastRefreshedAtMs = System.currentTimeMillis()
+                }
                 val error = skillsRes.exceptionOrNull()?.message ?: memoryRes.exceptionOrNull()?.message
-                localState.update { it.copy(errorBanner = error) }
+                if (showSpinner || error != null) {
+                    localState.update { it.copy(errorBanner = error) }
+                }
             } finally {
-                localState.update { it.copy(isRefreshing = false) }
+                if (showSpinner) {
+                    localState.update { it.copy(isRefreshing = false) }
+                }
             }
         }
     }
@@ -246,6 +268,10 @@ class SkillsViewModel(
 
     fun selectMemoryDocument(kind: MemoryKind) {
         localState.update { it.copy(selectedMemoryKind = kind, errorBanner = null) }
+    }
+
+    private companion object {
+        const val REFRESH_TTL_MS = 30_000L
     }
 
     fun saveMemoryDocument(kind: MemoryKind, content: String, savedMessage: String) {

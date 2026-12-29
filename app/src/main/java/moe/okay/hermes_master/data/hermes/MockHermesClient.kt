@@ -766,6 +766,19 @@ class MockHermesClient(
                 }
                 setApprovalMode(if (enable) ApprovalMode.OFF else ApprovalMode.MANUAL)
                 val notice = "Global YOLO ${if (enable) "enabled" else "disabled"} (Mock)"
+                val targetSid = sessionId ?: _activeSessionId.value
+                if (!targetSid.isNullOrBlank()) {
+                    appendSystemSlashMessage(targetSid, notice)
+                    return Result.success(
+                        SlashDispatchResult(
+                            type = "exec",
+                            output = notice,
+                            notice = notice,
+                            display = trimmed,
+                            appendedToTranscript = true,
+                        ),
+                    )
+                }
                 return Result.success(SlashDispatchResult(type = "exec", output = notice, notice = notice, display = trimmed))
             }
             val targetSid = sessionId ?: _activeSessionId.value
@@ -779,7 +792,16 @@ class MockHermesClient(
             }
             setSessionYolo(targetSid, next)
             val notice = "Session YOLO ${if (next) "enabled" else "disabled"} (Mock)"
-            return Result.success(SlashDispatchResult(type = "exec", output = notice, notice = notice, display = trimmed))
+            appendSystemSlashMessage(targetSid, notice)
+            return Result.success(
+                SlashDispatchResult(
+                    type = "exec",
+                    output = notice,
+                    notice = notice,
+                    display = trimmed,
+                    appendedToTranscript = true,
+                ),
+            )
         }
 
         if (name == "/approvals") {
@@ -794,13 +816,152 @@ class MockHermesClient(
             return Result.success(SlashDispatchResult(type = "exec", output = notice, notice = notice, display = trimmed))
         }
 
+        if (name in setOf("/new", "/reset", "/clear")) {
+            val created = createSession(title = arg.takeIf { it.isNotBlank() }).getOrThrow()
+            val notice = "Started new session: ${created.title}"
+            return Result.success(SlashDispatchResult(type = "exec", output = notice, notice = notice, display = trimmed))
+        }
+
+        if (name == "/title") {
+            val targetSid = sessionId ?: _activeSessionId.value
+                ?: return Result.failure(IllegalStateException("No active session"))
+            val nextTitle = arg.ifBlank { "Untitled Session" }
+            _sessions.update { list ->
+                list.map { if (it.sessionId == targetSid) it.copy(title = nextTitle) else it }
+            }
+            val notice = "Session title set to: $nextTitle"
+            return Result.success(SlashDispatchResult(type = "exec", output = notice, notice = notice, display = trimmed))
+        }
+
+        if (name in setOf("/steer", "/s")) {
+            val targetSid = sessionId ?: _activeSessionId.value
+                ?: return Result.failure(IllegalStateException("No active session"))
+            if (arg.isBlank()) return Result.failure(IllegalArgumentException("Usage: $name <message>"))
+            steerSession(targetSid, arg).getOrThrow()
+            return Result.success(
+                SlashDispatchResult(type = "exec", output = "Steered active turn.", notice = "Steered active turn.", display = trimmed),
+            )
+        }
+
+        if (name == "/undo") {
+            val targetSid = sessionId ?: _activeSessionId.value
+                ?: return Result.failure(IllegalStateException("No active session"))
+            val lastUser = _messagesBySession.value[targetSid]
+                .orEmpty()
+                .lastOrNull { it.role == ChatRole.USER }
+                ?: return Result.failure(IllegalStateException("No user message to undo"))
+            val restored = rewindToMessage(targetSid, lastUser.id).getOrThrow()
+            return Result.success(
+                SlashDispatchResult(
+                    type = "prefill",
+                    message = restored,
+                    notice = "Rewound last turn",
+                    display = trimmed,
+                ),
+            )
+        }
+
+        if (name == "/retry") {
+            val targetSid = sessionId ?: _activeSessionId.value
+                ?: return Result.failure(IllegalStateException("No active session"))
+            val lastUser = _messagesBySession.value[targetSid]
+                .orEmpty()
+                .lastOrNull { it.role == ChatRole.USER }
+                ?: return Result.failure(IllegalStateException("No user message to retry"))
+            editAndResendMessage(targetSid, lastUser.id, lastUser.content).getOrThrow()
+            return Result.success(
+                SlashDispatchResult(
+                    type = "send",
+                    display = lastUser.content,
+                    appendedToTranscript = true,
+                ),
+            )
+        }
+
+        if (name == "/help") {
+            val output = _slashCommands.value.joinToString("\n") { item ->
+                if (item.description.isNotBlank()) "${item.name} — ${item.description}" else item.name
+            }.ifBlank { "No slash commands registered." }
+            val targetSid = sessionId ?: _activeSessionId.value
+            if (!targetSid.isNullOrBlank()) {
+                appendSystemSlashMessage(targetSid, output)
+            }
+            return Result.success(
+                SlashDispatchResult(
+                    type = "exec",
+                    output = output,
+                    display = trimmed,
+                    appendedToTranscript = !targetSid.isNullOrBlank(),
+                ),
+            )
+        }
+
+        if (name == "/status") {
+            val targetSid = sessionId ?: _activeSessionId.value
+            val session = _sessions.value.firstOrNull { it.sessionId == targetSid }
+            val output = buildString {
+                append("Gateway: Mock (9119)\n")
+                append("Session: ${session?.title ?: "None"}\n")
+                append("Approval mode: ${_approvalMode.value.wireValue}\n")
+                append("Messages: ${_messagesBySession.value[targetSid].orEmpty().size}")
+            }
+            if (!targetSid.isNullOrBlank()) {
+                appendSystemSlashMessage(targetSid, "$trimmed\n$output")
+            }
+            return Result.success(
+                SlashDispatchResult(
+                    type = "exec",
+                    output = output,
+                    display = trimmed,
+                    appendedToTranscript = !targetSid.isNullOrBlank(),
+                ),
+            )
+        }
+
+        if (name in setOf("/compress", "/compact")) {
+            val targetSid = sessionId ?: _activeSessionId.value
+                ?: return Result.failure(IllegalStateException("No active session"))
+            val count = _messagesBySession.value[targetSid].orEmpty().size
+            val output = "Compressed context snapshot ($count message(s) summarized in Mock mode)."
+            appendSystemSlashMessage(targetSid, output)
+            return Result.success(
+                SlashDispatchResult(
+                    type = "exec",
+                    output = output,
+                    notice = output,
+                    display = trimmed,
+                    appendedToTranscript = true,
+                ),
+            )
+        }
+
+        val fallbackOutput = "Mock executed `$command` on profile default"
+        val targetSid = sessionId ?: _activeSessionId.value
+        if (!targetSid.isNullOrBlank()) {
+            appendSystemSlashMessage(targetSid, "$trimmed — $fallbackOutput")
+        }
         return Result.success(
             SlashDispatchResult(
                 type = "exec",
-                output = "Mock executed `$command` on profile default",
+                output = fallbackOutput,
                 display = command,
+                appendedToTranscript = !targetSid.isNullOrBlank(),
             ),
         )
+    }
+
+    private fun appendSystemSlashMessage(sessionId: String, text: String) {
+        val message = ChatMessage(
+            id = "sys-${UUID.randomUUID()}",
+            sessionId = sessionId,
+            role = ChatRole.SYSTEM,
+            content = text,
+            status = MessageStatus.COMPLETE,
+            createdAtEpochMs = nowMs(),
+        )
+        _messagesBySession.update { map ->
+            map + (sessionId to (map[sessionId].orEmpty() + message))
+        }
     }
 
     override suspend fun refreshInbox(): Result<List<InboxItem>> = Result.success(_inboxItems.value)

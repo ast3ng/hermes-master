@@ -3,6 +3,8 @@ package moe.okay.hermes_master.feature.inbox
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -56,6 +58,7 @@ class InboxViewModel(
     )
 
     private val localState = MutableStateFlow(LocalInboxState())
+    private var lastRefreshedAtMs: Long = 0L
 
     private val clientConnectionFlow = repository.activeClient.flatMapLatest { it.connectionState }
     private val inboxItemsFlow = repository.activeClient.flatMapLatest { it.inboxItems }
@@ -98,17 +101,36 @@ class InboxViewModel(
         initialValue = InboxUiState(),
     )
 
-    fun refresh() {
+    fun refresh() = refreshIfStale(force = true)
+
+    fun refreshIfStale(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && lastRefreshedAtMs > 0L && now - lastRefreshedAtMs < REFRESH_TTL_MS) {
+            return
+        }
+        val showSpinner = force || (uiState.value.allItems.isEmpty() && uiState.value.cronJobs.isEmpty())
         viewModelScope.launch {
-            localState.update { it.copy(isRefreshing = true, errorBanner = null) }
+            if (showSpinner) {
+                localState.update { it.copy(isRefreshing = true, errorBanner = null) }
+            }
             try {
                 val client = repository.activeClient.value
-                val inboxResult = client.refreshInbox()
-                val cronResult = client.refreshCronJobs()
+                val (inboxResult, cronResult) = coroutineScope {
+                    val inboxDeferred = async { client.refreshInbox() }
+                    val cronDeferred = async { client.refreshCronJobs() }
+                    inboxDeferred.await() to cronDeferred.await()
+                }
+                if (inboxResult.isSuccess || cronResult.isSuccess) {
+                    lastRefreshedAtMs = System.currentTimeMillis()
+                }
                 val error = inboxResult.exceptionOrNull()?.message ?: cronResult.exceptionOrNull()?.message
-                localState.update { it.copy(errorBanner = error) }
+                if (showSpinner || error != null) {
+                    localState.update { it.copy(errorBanner = error) }
+                }
             } finally {
-                localState.update { it.copy(isRefreshing = false) }
+                if (showSpinner) {
+                    localState.update { it.copy(isRefreshing = false) }
+                }
             }
         }
     }
@@ -218,5 +240,9 @@ class InboxViewModel(
 
     fun dismissBanner() {
         localState.update { it.copy(errorBanner = null, noticeBanner = null) }
+    }
+
+    private companion object {
+        const val REFRESH_TTL_MS = 30_000L
     }
 }

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
@@ -187,62 +188,54 @@ fun GlobalApprovalModeSelector(
         ApprovalMode.OFF,
     )
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .selectableGroup(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = modifier.fillMaxWidth(),
     ) {
-        Text(
-            text = stringResource(R.string.approval_policy_global_title),
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.semantics { heading() },
-        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .selectableGroup(),
+        ) {
+            Text(
+                text = stringResource(R.string.approval_policy_global_title),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp)
+                    .semantics { heading() },
+            )
 
-        modes.forEach { mode ->
-            val selected = selectedMode == mode
-            val containerColor = when {
-                selected && mode == ApprovalMode.OFF -> extended.dangerApprovalContainer
-                selected && mode == ApprovalMode.SMART -> extended.thinkingContainer
-                selected -> MaterialTheme.colorScheme.primaryContainer
-                else -> MaterialTheme.colorScheme.surfaceContainerLow
-            }
-            val contentColor = when {
-                selected && mode == ApprovalMode.OFF -> extended.onDangerApprovalContainer
-                selected && mode == ApprovalMode.SMART -> extended.onThinkingContainer
-                selected -> MaterialTheme.colorScheme.onPrimaryContainer
-                else -> MaterialTheme.colorScheme.onSurface
-            }
-            val borderColor = when {
-                selected && mode == ApprovalMode.OFF -> extended.dangerApproval
-                selected && mode == ApprovalMode.SMART -> extended.thinkingAccent
-                selected -> MaterialTheme.colorScheme.primary
-                else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-            }
-            val icon = when (mode) {
-                ApprovalMode.MANUAL -> HermesIcons.Security
-                ApprovalMode.SMART -> HermesIcons.SmartApproval
-                ApprovalMode.OFF -> HermesIcons.Yolo
-            }
-            val titleRes = when (mode) {
-                ApprovalMode.MANUAL -> R.string.approval_policy_mode_manual_title
-                ApprovalMode.SMART -> R.string.approval_policy_mode_smart_title
-                ApprovalMode.OFF -> R.string.approval_policy_mode_off_title
-            }
-            val descRes = when (mode) {
-                ApprovalMode.MANUAL -> R.string.approval_policy_mode_manual_desc
-                ApprovalMode.SMART -> R.string.approval_policy_mode_smart_desc
-                ApprovalMode.OFF -> R.string.approval_policy_mode_off_desc
-            }
+            modes.forEachIndexed { index, mode ->
+                if (index > 0) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    )
+                }
+                val selected = selectedMode == mode
+                val accentColor = when (mode) {
+                    ApprovalMode.MANUAL -> MaterialTheme.colorScheme.primary
+                    ApprovalMode.SMART -> extended.thinkingAccent
+                    ApprovalMode.OFF -> extended.dangerApproval
+                }
+                val icon = when (mode) {
+                    ApprovalMode.MANUAL -> HermesIcons.Security
+                    ApprovalMode.SMART -> HermesIcons.SmartApproval
+                    ApprovalMode.OFF -> HermesIcons.Yolo
+                }
+                val titleRes = when (mode) {
+                    ApprovalMode.MANUAL -> R.string.approval_policy_mode_manual_title
+                    ApprovalMode.SMART -> R.string.approval_policy_mode_smart_title
+                    ApprovalMode.OFF -> R.string.approval_policy_mode_off_title
+                }
+                val descRes = when (mode) {
+                    ApprovalMode.MANUAL -> R.string.approval_policy_mode_manual_desc
+                    ApprovalMode.SMART -> R.string.approval_policy_mode_smart_desc
+                    ApprovalMode.OFF -> R.string.approval_policy_mode_off_desc
+                }
 
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = containerColor,
-                contentColor = contentColor,
-                border = BorderStroke(if (selected) 1.5.dp else 1.dp, borderColor),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -253,29 +246,39 @@ fun GlobalApprovalModeSelector(
                             role = Role.RadioButton,
                             onClick = { onSelectMode(mode) },
                         )
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
+                        tint = if (selected) {
+                            accentColor
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                         modifier = Modifier
                             .padding(top = 2.dp)
                             .size(20.dp),
                     )
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
                             text = stringResource(titleRes),
-                            style = MaterialTheme.typography.titleSmall,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (selected && mode == ApprovalMode.OFF) {
+                                extended.dangerApproval
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
                         )
                         Text(
                             text = stringResource(descRes),
                             style = MaterialTheme.typography.bodySmall,
-                            color = contentColor.copy(alpha = 0.85f),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     RadioButton(

@@ -49,7 +49,6 @@ import androidx.compose.ui.unit.dp
 import java.util.Locale
 import kotlinx.coroutines.delay
 import moe.okay.hermes_master.R
-import moe.okay.hermes_master.core.designsystem.components.HermesCompactSpinner
 import moe.okay.hermes_master.core.designsystem.components.HermesWavyProgress
 import moe.okay.hermes_master.core.designsystem.icon.HermesIcons
 import moe.okay.hermes_master.core.designsystem.icon.HermesToolCategory
@@ -236,18 +235,15 @@ fun ToolCallGroupSection(
                     modifier = Modifier.size(28.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        if (runningStep != null) {
-                            HermesCompactSpinner(
-                                size = 15.dp,
-                                color = colorScheme.onPrimaryContainer,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = leadingFailedVisual?.icon ?: HermesIcons.Tool,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
+                        Icon(
+                            imageVector = if (runningStep != null) {
+                                HermesToolIcons.resolve(runningStep.name).icon
+                            } else {
+                                leadingFailedVisual?.icon ?: HermesIcons.Tool
+                            },
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
                     }
                 }
 
@@ -472,7 +468,7 @@ fun ToolCallStepCard(
                 )
             }
 
-            if (step.status == ToolCallStatus.RUNNING || step.status == ToolCallStatus.GENERATING) {
+            if (!nestedInGroup && (step.status == ToolCallStatus.RUNNING || step.status == ToolCallStatus.GENERATING)) {
                 val fraction = step.progressPercent?.let { (it.coerceIn(0, 100)) / 100f }
                 HermesWavyProgress(
                     progress = fraction?.let { { it } },

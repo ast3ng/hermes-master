@@ -355,9 +355,12 @@
     <string name="settings_node_deleted">已删除网关节点</string>
     <string name="settings_node_invalid_input">请输入有效的节点名称和网关 URL。</string>
     <string name="settings_profile_section">当前工作区 Profile</string>
+    <string name="settings_profile_short_label">Profile</string>
+    <string name="settings_profile_edit_title">编辑工作区 Profile</string>
     <string name="settings_profile_apply">应用 Profile</string>
     <string name="settings_appearance_section">主题与无障碍</string>
     <string name="settings_code_font_section">代码块字体</string>
+    <string name="settings_code_font_summary">%1$s · %2$d sp</string>
     <string name="settings_code_font_subtitle">作用于 Markdown 代码块、行内代码与宿主机终端视口</string>
     <string name="settings_code_font_preset_iosevka">Iosevka（默认）</string>
     <string name="settings_code_font_preset_jetbrains">JetBrains Mono</string>

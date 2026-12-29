@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
@@ -2231,6 +2232,265 @@ class RealHermesProtocolIntegrationTest {
             assertEquals("Q1 edited", restored)
             assertEquals(1, undoCount.get())
             assertTrue(client.messagesBySession.value["s-leg"].orEmpty().isEmpty())
+        }
+        client.disconnect()
+    }
+
+    @Test
+    fun realClient_gatewaySlashCommands_execFallbackSkillAndDedicatedRpcs(): Unit = runBlocking {
+        val okHttp = HermesOkHttpFactory.create()
+        val vault = InMemoryCredentialVault()
+        val client = RealHermesClient(
+            okHttpClient = okHttp,
+            credentialVault = vault,
+            appScope = clientScope,
+        )
+
+        val calledMethods = CopyOnWriteArrayList<String>()
+        val submittedTexts = CopyOnWriteArrayList<String>()
+
+        server.enqueue(
+            MockResponse.Builder()
+                .setHeader("Sec-WebSocket-Protocol", "hermes-gateway-v1")
+                .webSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send(
+                                """{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"heartbeat":false,"resumed_handshake":true,"session_authority":true,"replay_epoch":"ep-sl","version":"2026.12.0"}}}""",
+                            )
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(code, reason)
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            text.lines().filter { it.isNotBlank() }.forEach { line ->
+                                val req = HermesJsonRpcCodec.wireJson.parseToJsonElement(line).jsonObject
+                                val id = req["id"]?.jsonPrimitive?.content ?: return@forEach
+                                val method = req["method"]?.jsonPrimitive?.content.orEmpty()
+                                val params = req["params"]?.jsonObject ?: buildJsonObject {}
+                                calledMethods.add(method)
+                                when (method) {
+                                    "client.hello" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"capabilities_result":{"server_requests":["approval"]},"per_session_replay":[],"open_requests":[]}}""",
+                                    )
+                                    "runtime.describe" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"version":"2026.12.0"}}""",
+                                    )
+                                    "session.list" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"scope":"live","sessions":[{"session_id":"s-sl","id":"s-sl","title":"Slash Chat","running":false,"last_active_at":1700000200.0}]}}""",
+                                    )
+                                    "session.active_list" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"sessions":[]}}""",
+                                    )
+                                    "inbox.list" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"items":[],"unread_count":0}}""",
+                                    )
+                                    "commands.catalog" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"categories":[{"name":"session","pairs":[["/status","Show status"],["/usage","Show usage"]]}]}}""",
+                                    )
+                                    "session.resume" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"session_id":"s-sl","running":false,"messages":[],"pending":[],"prompts":[],"info":{"title":"Slash Chat","model":"m","provider":"p"}}}""",
+                                    )
+                                    "slash.exec" -> {
+                                        val cmd = params["command"]?.jsonPrimitive?.content.orEmpty()
+                                        if (cmd.startsWith("deploy-skill")) {
+                                            webSocket.send(
+                                                """{"jsonrpc":"2.0","id":"$id","error":{"code":4018,"message":"skill command: use command.dispatch for /deploy-skill"}}""",
+                                            )
+                                        } else {
+                                            webSocket.send(
+                                                """{"jsonrpc":"2.0","id":"$id","result":{"output":"\u001b[32mTokens used: 420\u001b[0m"}}""",
+                                            )
+                                        }
+                                    }
+                                    "command.dispatch" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"type":"skill","display":"/deploy-skill prod","message":"[SKILL EXPANDED] deploy to prod","notice":"Skill loaded"}}""",
+                                    )
+                                    "prompt.submit" -> {
+                                        submittedTexts.add(params["text"]?.jsonPrimitive?.content.orEmpty())
+                                        webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{"ok":true}}""")
+                                    }
+                                    "session.status" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"model":"hermes-4","tokens":128}}""",
+                                    )
+                                    "session.title" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"title":"Renamed Session"}}""",
+                                    )
+                                    "session.compress" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"removed":6,"summary":{"headline":"Compressed 6 messages"}}}""",
+                                    )
+                                    "session.create" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"session_id":"s-sl-new","running":false,"messages":[],"pending":[],"prompts":[],"info":{"title":"Fresh"}}}""",
+                                    )
+                                    else -> webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{}}""")
+                                }
+                            }
+                        }
+                    },
+                )
+                .build(),
+        )
+
+        val node = GatewayNodeConfig(
+            id = "node-sl",
+            name = "Slash Test",
+            baseUrl = server.url("/").toString(),
+            kind = NodeKind.LOCAL_LOOPBACK,
+            authMode = GatewayAuthMode.NONE,
+        )
+        withTimeout(5_000L) {
+            client.connect(node, "default")
+            client.activeSessionId.first { it == "s-sl" }
+
+            // 1. slash.exec built-in strips ANSI and appends system message
+            val usageRes = client.dispatchSlashCommand("/usage", "s-sl").getOrThrow()
+            assertTrue(usageRes.appendedToTranscript)
+            assertEquals("Tokens used: 420", usageRes.output)
+            assertTrue(client.messagesBySession.value["s-sl"].orEmpty().any {
+                it.role == ChatRole.SYSTEM && it.content.contains("Tokens used: 420")
+            })
+
+            // 2. slash.exec 4018 falls back to command.dispatch skill -> submits expanded message while showing display
+            val skillRes = client.dispatchSlashCommand("/deploy-skill prod", "s-sl").getOrThrow()
+            assertEquals("skill", skillRes.type)
+            assertTrue(skillRes.appendedToTranscript)
+            assertEquals(listOf("[SKILL EXPANDED] deploy to prod"), submittedTexts)
+            assertTrue(client.messagesBySession.value["s-sl"].orEmpty().any {
+                it.role == ChatRole.USER && it.content == "/deploy-skill prod"
+            })
+
+            // 3. Dedicated RPCs
+            val statusRes = client.dispatchSlashCommand("/status", "s-sl").getOrThrow()
+            assertTrue(statusRes.appendedToTranscript)
+            assertTrue(statusRes.output.orEmpty().contains("hermes-4"))
+
+            val titleRes = client.dispatchSlashCommand("/title Renamed Session", "s-sl").getOrThrow()
+            assertTrue(titleRes.notice.orEmpty().contains("Renamed Session"))
+            assertEquals("Renamed Session", client.sessions.value.first { it.sessionId == "s-sl" }.title)
+
+            val compressRes = client.dispatchSlashCommand("/compress", "s-sl").getOrThrow()
+            assertTrue(compressRes.appendedToTranscript)
+            assertTrue(compressRes.output.orEmpty().contains("Compressed 6 messages"))
+
+            val newRes = client.dispatchSlashCommand("/new Fresh", "s-sl").getOrThrow()
+            assertTrue(newRes.notice.orEmpty().contains("Fresh"))
+            assertEquals("s-sl-new", client.activeSessionId.value)
+
+            assertTrue("slash.exec" in calledMethods)
+            assertTrue("command.dispatch" in calledMethods)
+            assertTrue("session.status" in calledMethods)
+            assertTrue("session.title" in calledMethods)
+            assertTrue("session.compress" in calledMethods)
+            assertTrue("session.create" in calledMethods)
+        }
+        client.disconnect()
+    }
+
+    @Test
+    fun realClient_optimisticPinRollsBackOnFailure_andOpenSessionSwitchesImmediately(): Unit = runBlocking {
+        val okHttp = HermesOkHttpFactory.create()
+        val vault = InMemoryCredentialVault()
+        val client = RealHermesClient(
+            okHttpClient = okHttp,
+            credentialVault = vault,
+            appScope = clientScope,
+        )
+
+        val releaseSecondResume = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val resumeSent = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+        // Enqueue WebSocket upgrade first; REST snapshot/pin failure response comes after connect.
+        server.enqueue(
+            MockResponse.Builder()
+                .setHeader("Sec-WebSocket-Protocol", "hermes-gateway-v1")
+                .webSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send(
+                                """{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"heartbeat":false,"resumed_handshake":true,"session_authority":false,"replay_epoch":"ep-opt","version":"2026.12.0"}}}""",
+                            )
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(code, reason)
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            text.lines().filter { it.isNotBlank() }.forEach { line ->
+                                val req = HermesJsonRpcCodec.wireJson.parseToJsonElement(line).jsonObject
+                                val id = req["id"]?.jsonPrimitive?.content ?: return@forEach
+                                val method = req["method"]?.jsonPrimitive?.content.orEmpty()
+                                val params = req["params"]?.jsonObject ?: buildJsonObject {}
+                                when (method) {
+                                    "client.hello" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"capabilities_result":{"server_requests":[]},"per_session_replay":[],"open_requests":[]}}""",
+                                    )
+                                    "runtime.describe" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"version":"2026.12.0"}}""",
+                                    )
+                                    "session.list" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"scope":"live","sessions":[{"session_id":"s-1","id":"s-1","title":"One","last_active_at":2000.0},{"session_id":"s-2","id":"s-2","title":"Two","last_active_at":1000.0}]}}""",
+                                    )
+                                    "inbox.list" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"items":[],"unread_count":0}}""",
+                                    )
+                                    "commands.catalog" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","result":{"categories":[]}}""",
+                                    )
+                                    "session.resume" -> {
+                                        val sid = params["session_id"]?.jsonPrimitive?.content.orEmpty()
+                                        if (sid == "s-2") {
+                                            resumeSent.complete(Unit)
+                                            clientScope.launch {
+                                                releaseSecondResume.await()
+                                                webSocket.send(
+                                                    """{"jsonrpc":"2.0","id":"$id","result":{"session_id":"s-2","running":false,"messages":[],"pending":[],"prompts":[],"info":{"title":"Two"}}}""",
+                                                )
+                                            }
+                                        } else {
+                                            webSocket.send(
+                                                """{"jsonrpc":"2.0","id":"$id","result":{"session_id":"s-1","running":false,"messages":[],"pending":[],"prompts":[],"info":{"title":"One"}}}""",
+                                            )
+                                        }
+                                    }
+                                    "session.mutate" -> webSocket.send(
+                                        """{"jsonrpc":"2.0","id":"$id","error":{"code":5000,"message":"mutate failed"}}""",
+                                    )
+                                    else -> webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":{}}""")
+                                }
+                            }
+                        }
+                    },
+                )
+                .build(),
+        )
+        // REST snapshot lookup fails with 500 to verify optimistic pin rollback.
+        server.enqueue(MockResponse.Builder().code(500).body("""{"detail":"pin failed"}""").build())
+
+        val node = GatewayNodeConfig(
+            id = "node-opt",
+            name = "Opt Test",
+            baseUrl = server.url("/").toString(),
+            kind = NodeKind.LOCAL_LOOPBACK,
+            authMode = GatewayAuthMode.NONE,
+        )
+        withTimeout(5_000L) {
+            client.connect(node, "default")
+            client.activeSessionId.first { it == "s-1" }
+
+            // openSession switches activeSessionId BEFORE session.resume returns
+            val openJob = launch { client.openSession("s-2") }
+            resumeSent.await()
+            assertEquals("s-2", client.activeSessionId.value)
+            releaseSecondResume.complete(Unit)
+            openJob.join()
+
+            // setSessionPinned rolls back on failure
+            val pinRes = client.setSessionPinned("s-2", true)
+            assertTrue(pinRes.isFailure)
+            assertFalse(client.sessions.value.first { it.sessionId == "s-2" }.pinned)
         }
         client.disconnect()
     }

@@ -46,6 +46,7 @@ class McpViewModel(
     )
 
     private val localState = MutableStateFlow(LocalMcpState())
+    private var lastRefreshedAtMs: Long = 0L
     private val serversFlow = repository.activeClient.flatMapLatest { it.mcpServers }
 
     val uiState: StateFlow<McpUiState> = combine(
@@ -79,18 +80,32 @@ class McpViewModel(
         initialValue = McpUiState(),
     )
 
-    fun refresh() {
+    fun refresh() = refreshIfStale(force = true)
+
+    fun refreshIfStale(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && lastRefreshedAtMs > 0L && now - lastRefreshedAtMs < REFRESH_TTL_MS) {
+            return
+        }
+        val showSpinner = force || uiState.value.servers.isEmpty()
         viewModelScope.launch {
-            localState.update { it.copy(isRefreshing = true, errorBanner = null) }
+            if (showSpinner) {
+                localState.update { it.copy(isRefreshing = true, errorBanner = null) }
+            }
             try {
                 repository.activeClient.value.refreshMcpServers()
+                    .onSuccess { lastRefreshedAtMs = System.currentTimeMillis() }
                     .onFailure { cause ->
-                        localState.update {
-                            it.copy(errorBanner = cause.message ?: "Failed to refresh MCP servers")
+                        if (showSpinner) {
+                            localState.update {
+                                it.copy(errorBanner = cause.message ?: "Failed to refresh MCP servers")
+                            }
                         }
                     }
             } finally {
-                localState.update { it.copy(isRefreshing = false) }
+                if (showSpinner) {
+                    localState.update { it.copy(isRefreshing = false) }
+                }
             }
         }
     }
@@ -176,5 +191,9 @@ class McpViewModel(
 
     fun dismissBanner() {
         localState.update { it.copy(errorBanner = null, noticeBanner = null) }
+    }
+
+    private companion object {
+        const val REFRESH_TTL_MS = 30_000L
     }
 }

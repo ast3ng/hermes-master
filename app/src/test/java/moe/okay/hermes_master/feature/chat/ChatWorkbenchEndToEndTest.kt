@@ -164,8 +164,11 @@ class ChatWorkbenchEndToEndTest {
                 assertTrue(paletteOpen.slashSuggestions.any { it.name == "/status" })
 
                 viewModel.sendOrDispatch("/status")
-                val noticeState = viewModel.uiState.first { it.slashOutputNotice != null }
-                assertTrue(noticeState.slashOutputNotice!!.contains("/status"))
+                val statusState = viewModel.uiState.first { state ->
+                    state.messages.any { it.role == ChatRole.SYSTEM && it.content.contains("/status") }
+                }
+                assertTrue(statusState.messages.any { it.role == ChatRole.SYSTEM && it.content.contains("Approval mode") })
+                assertEquals(null, statusState.slashOutputNotice)
 
                 // 3. Interrupt an active streaming turn cleanly
                 viewModel.sendOrDispatch("Summarize architecture")
@@ -808,6 +811,47 @@ class ChatWorkbenchEndToEndTest {
                 }
                 assertEquals("Updated question", restoredFromCallback)
                 assertTrue(rewound.messages.isEmpty())
+            }
+        } finally {
+            collector.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun chatViewModel_slashHelpUndoPrefillAndPaletteFiltering(): Unit = runBlocking {
+        val collector = testScope.launch { viewModel.uiState.collect {} }
+        try {
+            withTimeout(5_000L) {
+                viewModel.selectNode(HermesUserPreferences.DEFAULT_MOCK_NODE_ID)
+                viewModel.uiState.first { it.connectionState is ConnectionState.Ready && !it.isSwitchingNode }
+                viewModel.createSession("Slash Flow")
+                viewModel.uiState.first { it.activeSession?.title == "Slash Flow" }
+
+                // Local slash filtering works immediately without waiting for network
+                viewModel.onComposerChanged("/st")
+                val filtered = viewModel.uiState.first { it.showSlashPalette }
+                assertTrue(filtered.slashSuggestions.any { it.name == "/status" })
+
+                // /help appends system message to transcript without duplicating into top notice banner
+                viewModel.sendOrDispatch("/help")
+                val afterHelp = viewModel.uiState.first { state ->
+                    state.messages.any { it.role == ChatRole.SYSTEM && it.content.contains("/help") }
+                }
+                assertEquals(null, afterHelp.slashOutputNotice)
+
+                // Send a prompt, wait for completion, then /undo sets pendingComposerPrefill
+                viewModel.sendOrDispatch("Undo me")
+                viewModel.uiState.first { state ->
+                    state.messages.any { it.role == ChatRole.USER && it.content == "Undo me" } &&
+                        !state.isStreaming &&
+                        state.messages.lastOrNull()?.status == MessageStatus.COMPLETE
+                }
+
+                viewModel.sendOrDispatch("/undo")
+                val prefilled = viewModel.uiState.first { it.pendingComposerPrefill == "Undo me" }
+                assertEquals("Undo me", prefilled.pendingComposerPrefill)
+                viewModel.consumeComposerPrefill()
+                viewModel.uiState.first { it.pendingComposerPrefill == null }
             }
         } finally {
             collector.cancelAndJoin()

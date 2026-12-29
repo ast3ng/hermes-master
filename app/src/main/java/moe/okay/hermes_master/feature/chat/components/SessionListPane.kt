@@ -375,16 +375,28 @@ private fun SessionSummaryCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             when {
-                session.running || isOpening -> {
+                isOpening -> {
                     HermesCompactSpinner(
-                        size = 15.dp,
+                        size = 14.dp,
                         strokeWidth = 2.dp,
-                        color = if (session.waitingForInput) {
-                            extended.warning
-                        } else {
-                            MaterialTheme.colorScheme.primary
-                        },
-                        contentDescription = runningLabel,
+                        color = MaterialTheme.colorScheme.primary,
+                        contentDescription = stringResource(R.string.chat_loading_session_title),
+                    )
+                }
+
+                session.running -> {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(
+                                color = if (session.waitingForInput) {
+                                    extended.warning
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                                shape = CircleShape,
+                            )
+                            .semantics { contentDescription = runningLabel },
                     )
                 }
 

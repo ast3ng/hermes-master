@@ -97,7 +97,7 @@ fun SkillsRoute(
     val uiState by skillsViewModel.uiState.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
-        skillsViewModel.refresh()
+        skillsViewModel.refreshIfStale(force = false)
     }
 
     SkillsScreen(
@@ -201,17 +201,10 @@ fun SkillsScreen(
                         onClick = onRefresh,
                         enabled = !uiState.isRefreshing,
                     ) {
-                        if (uiState.isRefreshing) {
-                            HermesCompactSpinner(
-                                size = 18.dp,
-                                contentDescription = stringResource(R.string.common_refresh),
-                            )
-                        } else {
-                            Icon(
-                                imageVector = HermesIcons.Reconnecting,
-                                contentDescription = stringResource(R.string.common_refresh),
-                            )
-                        }
+                        Icon(
+                            imageVector = HermesIcons.Reconnecting,
+                            contentDescription = stringResource(R.string.common_refresh),
+                        )
                     }
                 },
             )

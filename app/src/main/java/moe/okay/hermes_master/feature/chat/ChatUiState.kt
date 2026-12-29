@@ -42,6 +42,7 @@ data class ChatUiState(
     val isStreaming: Boolean = false,
     val pendingAttachments: List<ComposerAttachment> = emptyList(),
     val isUploadingAttachments: Boolean = false,
+    val pendingComposerPrefill: String? = null,
     val slashOutputNotice: String? = null,
     val errorBanner: String? = null,
     val submittingApprovalKeys: Set<String> = emptySet(),
@@ -70,11 +71,11 @@ data class ChatUiState(
         get() = sessions.count { it.running }
 
     val hasTopBarActivity: Boolean
-        get() = openingSessionId != null ||
-            isCreatingSession ||
-            isSendingPrompt ||
+        get() = (openingSessionId != null && messages.isNotEmpty()) ||
+            (isCreatingSession && messages.isNotEmpty()) ||
+            (isSendingPrompt && !isStreaming && !isAwaitingFirstAssistantToken) ||
             isUploadingAttachments ||
-            isSwitchingNode ||
+            (isSwitchingNode && messages.isNotEmpty()) ||
             isRewinding ||
             (isBootstrapping && messages.isNotEmpty())
 }

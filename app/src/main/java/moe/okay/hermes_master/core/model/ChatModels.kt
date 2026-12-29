@@ -107,4 +107,7 @@ data class SlashDispatchResult(
     val message: String? = null,
     val name: String? = null,
     val notice: String? = null,
+    val target: String? = null,
+    val warning: String? = null,
+    val appendedToTranscript: Boolean = false,
 )

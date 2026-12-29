@@ -139,6 +139,9 @@ class MockHermesClientTest {
                 val list = map[session.sessionId].orEmpty()
                 list.size == 4 && list.last().status == MessageStatus.COMPLETE
             }[session.sessionId].orEmpty()
+            mockClient.sessions.first { list ->
+                list.firstOrNull { it.sessionId == session.sessionId }?.running == false
+            }
             val secondUserId = afterSecond[2].id
 
             // Rewind to second prompt removes second prompt + second reply and returns text

@@ -100,7 +100,7 @@ fun McpRoute(
     val uiState by mcpViewModel.uiState.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
-        mcpViewModel.refresh()
+        mcpViewModel.refreshIfStale(force = false)
     }
 
     McpScreen(
@@ -193,17 +193,10 @@ fun McpScreen(
                         onClick = onRefresh,
                         enabled = !uiState.isRefreshing,
                     ) {
-                        if (uiState.isRefreshing) {
-                            HermesCompactSpinner(
-                                size = 18.dp,
-                                contentDescription = stringResource(R.string.common_refresh),
-                            )
-                        } else {
-                            Icon(
-                                imageVector = HermesIcons.Reconnecting,
-                                contentDescription = stringResource(R.string.common_refresh),
-                            )
-                        }
+                        Icon(
+                            imageVector = HermesIcons.Reconnecting,
+                            contentDescription = stringResource(R.string.common_refresh),
+                        )
                     }
                 },
             )

@@ -65,7 +65,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import moe.okay.hermes_master.AppContainer
 import moe.okay.hermes_master.R
-import moe.okay.hermes_master.core.designsystem.components.HermesCompactSpinner
 import moe.okay.hermes_master.core.designsystem.components.HermesEmptyStateView
 import moe.okay.hermes_master.core.designsystem.components.HermesErrorRecoveryView
 import moe.okay.hermes_master.core.designsystem.components.HermesLoadingMorph
@@ -282,17 +281,10 @@ fun WorkspaceFilesScreen(
                         onClick = onRefresh,
                         enabled = !uiState.isLoadingDirectory,
                     ) {
-                        if (uiState.isLoadingDirectory) {
-                            HermesCompactSpinner(
-                                size = 18.dp,
-                                contentDescription = stringResource(R.string.files_refresh),
-                            )
-                        } else {
-                            Icon(
-                                imageVector = HermesIcons.Reconnecting,
-                                contentDescription = stringResource(R.string.files_refresh),
-                            )
-                        }
+                        Icon(
+                            imageVector = HermesIcons.Reconnecting,
+                            contentDescription = stringResource(R.string.files_refresh),
+                        )
                     }
                 },
             )
@@ -303,7 +295,8 @@ fun WorkspaceFilesScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            if (uiState.isLoadingDirectory || uiState.isLoadingCatalog) {
+            val hasVisibleEntries = uiState.visibleEntries.isNotEmpty()
+            if ((uiState.isLoadingDirectory && hasVisibleEntries) || (uiState.isLoadingCatalog && !uiState.isLoadingDirectory)) {
                 HermesWavyProgress(
                     linear = true,
                     color = MaterialTheme.colorScheme.primary,

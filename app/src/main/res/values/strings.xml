@@ -355,9 +355,12 @@
     <string name="settings_node_deleted">Deleted gateway node</string>
     <string name="settings_node_invalid_input">Enter a valid display name and gateway URL.</string>
     <string name="settings_profile_section">Active Workspace Profile</string>
+    <string name="settings_profile_short_label">Profile</string>
+    <string name="settings_profile_edit_title">Edit workspace profile</string>
     <string name="settings_profile_apply">Apply profile</string>
     <string name="settings_appearance_section">Theme &amp; Accessibility</string>
     <string name="settings_code_font_section">Code Typography</string>
+    <string name="settings_code_font_summary">%1$s · %2$d sp</string>
     <string name="settings_code_font_subtitle">Applies to Markdown code blocks, inline code, and host terminal viewports</string>
     <string name="settings_code_font_preset_iosevka">Iosevka (Default)</string>
     <string name="settings_code_font_preset_jetbrains">JetBrains Mono</string>

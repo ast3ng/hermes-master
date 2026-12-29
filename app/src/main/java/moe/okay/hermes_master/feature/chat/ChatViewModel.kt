@@ -2,6 +2,8 @@ package moe.okay.hermes_master.feature.chat
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -40,6 +42,7 @@ private data class ClientChatSnapshot(
 private data class LocalChatControls(
     val slashSuggestions: List<SlashCommandItem> = emptyList(),
     val showSlashPalette: Boolean = false,
+    val pendingComposerPrefill: String? = null,
     val slashOutputNotice: String? = null,
     val errorBanner: String? = null,
     val submittingApprovalKeys: Set<String> = emptySet(),
@@ -62,6 +65,10 @@ class ChatViewModel(
 ) : ViewModel() {
 
     private val localControls = MutableStateFlow(LocalChatControls())
+    private var slashSuggestJob: Job? = null
+    private var lastSlashPrefix: String? = null
+    private var selectSessionJob: Job? = null
+    private var lastSessionsRefreshMs: Long = 0L
 
     private val clientSnapshot = combine(
         combine(
@@ -157,6 +164,7 @@ class ChatViewModel(
             isStreaming = messages.hasStreamingTurn() || activeSession?.running == true,
             pendingAttachments = local.pendingAttachments,
             isUploadingAttachments = local.isUploadingAttachments,
+            pendingComposerPrefill = local.pendingComposerPrefill,
             slashOutputNotice = local.slashOutputNotice,
             errorBanner = local.errorBanner,
             submittingApprovalKeys = local.submittingApprovalKeys,
@@ -197,8 +205,30 @@ class ChatViewModel(
             localControls.update { it.copy(isRefreshingSessions = true) }
             try {
                 repository.activeClient.value.refreshSessions()
+                    .onSuccess { lastSessionsRefreshMs = System.currentTimeMillis() }
             } finally {
                 localControls.update { it.copy(isRefreshingSessions = false) }
+            }
+        }
+    }
+
+    fun refreshSessionsIfStale() {
+        val now = System.currentTimeMillis()
+        if (lastSessionsRefreshMs > 0L && now - lastSessionsRefreshMs < SESSIONS_REFRESH_TTL_MS) {
+            return
+        }
+        val hasSessions = uiState.value.sessions.isNotEmpty()
+        viewModelScope.launch {
+            if (!hasSessions) {
+                localControls.update { it.copy(isRefreshingSessions = true) }
+            }
+            try {
+                repository.activeClient.value.refreshSessions()
+                    .onSuccess { lastSessionsRefreshMs = System.currentTimeMillis() }
+            } finally {
+                if (!hasSessions) {
+                    localControls.update { it.copy(isRefreshingSessions = false) }
+                }
             }
         }
     }
@@ -257,13 +287,20 @@ class ChatViewModel(
     }
 
     fun selectSession(sessionId: String) {
-        if (sessionId == repository.activeClient.value.activeSessionId.value) return
-        viewModelScope.launch {
-            localControls.update {
-                it.copy(errorBanner = null, editingMessage = null, openingSessionId = sessionId)
-            }
+        val client = repository.activeClient.value
+        if (sessionId == client.activeSessionId.value) return
+        selectSessionJob?.cancel()
+        val hasCachedMessages = !client.messagesBySession.value[sessionId].isNullOrEmpty()
+        localControls.update {
+            it.copy(
+                errorBanner = null,
+                editingMessage = null,
+                openingSessionId = if (hasCachedMessages) null else sessionId,
+            )
+        }
+        selectSessionJob = viewModelScope.launch {
             try {
-                repository.activeClient.value.openSession(sessionId)
+                client.openSession(sessionId)
                     .onFailure { err ->
                         localControls.update { it.copy(errorBanner = err.message ?: "Failed to open session") }
                     }
@@ -321,11 +358,15 @@ class ChatViewModel(
     fun onComposerChanged(rawText: String) {
         val prefix = SlashCommandHelper.extractActiveSlashPrefix(rawText)
         if (prefix == null) {
+            lastSlashPrefix = null
+            slashSuggestJob?.cancel()
+            slashSuggestJob = null
             if (localControls.value.showSlashPalette) {
                 localControls.update { it.copy(showSlashPalette = false, slashSuggestions = emptyList()) }
             }
             return
         }
+        lastSlashPrefix = prefix
         val cached = SlashCommandHelper.filterSuggestions(
             prefix = prefix,
             commands = repository.activeClient.value.slashCommands.value,
@@ -336,15 +377,24 @@ class ChatViewModel(
                 slashSuggestions = cached,
             )
         }
-        viewModelScope.launch {
+        slashSuggestJob?.cancel()
+        slashSuggestJob = viewModelScope.launch {
+            delay(SLASH_SUGGEST_DEBOUNCE_MS)
             val sessionId = uiState.value.activeSessionId
             repository.activeClient.value.fetchSlashSuggestions(prefix, sessionId)
                 .onSuccess { remote ->
-                    if (localControls.value.showSlashPalette) {
+                    if (remote.isNotEmpty() &&
+                        lastSlashPrefix == prefix &&
+                        localControls.value.showSlashPalette
+                    ) {
                         localControls.update { it.copy(slashSuggestions = remote) }
                     }
                 }
         }
+    }
+
+    fun consumeComposerPrefill() {
+        localControls.update { it.copy(pendingComposerPrefill = null) }
     }
 
     fun toggleSlashPalette() {
@@ -641,12 +691,21 @@ class ChatViewModel(
                 ) {
                     client.dispatchSlashCommand(trimmed, sessionId)
                         .onSuccess { result ->
-                            val summary = result.output
-                                ?: result.message
-                                ?: result.notice
-                                ?: result.display
-                                ?: "Executed $trimmed"
-                            localControls.update { it.copy(slashOutputNotice = summary) }
+                            if (result.type == "prefill" && !result.message.isNullOrBlank()) {
+                                localControls.update {
+                                    it.copy(
+                                        pendingComposerPrefill = result.message,
+                                        slashOutputNotice = result.notice,
+                                    )
+                                }
+                            } else if (!result.appendedToTranscript || !result.notice.isNullOrBlank()) {
+                                val summary = result.notice
+                                    ?: result.output
+                                    ?: result.message
+                                    ?: result.display
+                                    ?: "Executed $trimmed"
+                                localControls.update { it.copy(slashOutputNotice = summary) }
+                            }
                         }
                         .onFailure { err ->
                             localControls.update {
@@ -766,5 +825,10 @@ class ChatViewModel(
                 }
             localControls.update { it.copy(isUpdatingApprovalPolicy = false) }
         }
+    }
+
+    private companion object {
+        const val SLASH_SUGGEST_DEBOUNCE_MS = 180L
+        const val SESSIONS_REFRESH_TTL_MS = 15_000L
     }
 }

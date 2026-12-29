@@ -194,17 +194,10 @@ fun TerminalScreen(
                         onClick = onReopen,
                         enabled = !uiState.isConnecting,
                     ) {
-                        if (uiState.isConnecting) {
-                            HermesCompactSpinner(
-                                size = 18.dp,
-                                contentDescription = stringResource(R.string.terminal_reconnect),
-                            )
-                        } else {
-                            Icon(
-                                imageVector = HermesIcons.Reconnecting,
-                                contentDescription = stringResource(R.string.terminal_reconnect),
-                            )
-                        }
+                        Icon(
+                            imageVector = HermesIcons.Reconnecting,
+                            contentDescription = stringResource(R.string.terminal_reconnect),
+                        )
                     }
                 },
             )
@@ -600,17 +593,10 @@ private fun TrackedProcessesPanel(
                 onClick = onRefresh,
                 enabled = !isRefreshing,
             ) {
-                if (isRefreshing) {
-                    HermesCompactSpinner(
-                        size = 18.dp,
-                        contentDescription = stringResource(R.string.common_refresh),
-                    )
-                } else {
-                    Icon(
-                        imageVector = HermesIcons.Reconnecting,
-                        contentDescription = stringResource(R.string.common_refresh),
-                    )
-                }
+                Icon(
+                    imageVector = HermesIcons.Reconnecting,
+                    contentDescription = stringResource(R.string.common_refresh),
+                )
             }
         }
 

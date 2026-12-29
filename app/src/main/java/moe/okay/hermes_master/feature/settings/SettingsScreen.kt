@@ -7,12 +7,19 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -27,9 +34,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -37,6 +45,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -49,7 +59,10 @@ import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -57,7 +70,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberSliderState
@@ -71,12 +83,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -89,7 +103,7 @@ import moe.okay.hermes_master.AppContainer
 import moe.okay.hermes_master.BuildConfig
 import moe.okay.hermes_master.R
 import moe.okay.hermes_master.core.designsystem.components.HermesCompactSpinner
-import moe.okay.hermes_master.core.designsystem.components.HermesStatusBadge
+import moe.okay.hermes_master.core.designsystem.components.HermesConnectionStatus
 import moe.okay.hermes_master.core.designsystem.components.HermesWavyProgress
 import moe.okay.hermes_master.core.designsystem.icon.HermesIcons
 import moe.okay.hermes_master.core.designsystem.theme.HermesTheme
@@ -210,6 +224,8 @@ fun SettingsScreen(
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     var pendingDeleteNode by remember { mutableStateOf<GatewayNodeConfig?>(null) }
+    var showProfileDialog by rememberSaveable { mutableStateOf(false) }
+    var codeFontExpanded by rememberSaveable { mutableStateOf(false) }
     var notificationPermissionGranted by remember { mutableStateOf(hasNotificationPermission()) }
     var sendTestAfterPermissionGrant by remember { mutableStateOf(false) }
     var isImportingFont by remember { mutableStateOf(false) }
@@ -328,9 +344,7 @@ fun SettingsScreen(
         ) {
             val hasTopActivity = uiState.isUpdatingApprovalMode ||
                 uiState.isApplyingProfile ||
-                uiState.deletingNodeIds.isNotEmpty() ||
-                uiState.connectionState is ConnectionState.Connecting ||
-                uiState.connectionState is ConnectionState.Handshaking
+                uiState.deletingNodeIds.isNotEmpty()
             if (hasTopActivity) {
                 HermesWavyProgress(
                     linear = true,
@@ -345,168 +359,87 @@ fun SettingsScreen(
                     .weight(1f)
                     .widthIn(max = 820.dp)
                     .fillMaxWidth(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                item("nodes_header") {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        HermesStatusBadge(
-                            status = uiState.connectionState.toBadgeStatus(),
-                            detailText = uiState.connectionState.toBadgeDetail(),
+                item("gateway_group") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SettingsSectionHeader(
+                            title = stringResource(R.string.settings_nodes_section),
+                            actionLabel = stringResource(R.string.settings_add_node),
+                            onAction = onOpenNewNodeEditor,
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.settings_nodes_section),
-                                style = MaterialTheme.typography.titleMedium,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .semantics { heading() },
+                        SettingsGroupCard {
+                            CompactConnectionStatusRow(
+                                connectionState = uiState.connectionState,
+                                onDiagnose = { onOpenDiagnostics(prefs.activeNode?.id) },
                             )
-                            Button(
-                                onClick = onOpenNewNodeEditor,
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                            ) {
-                                Icon(
-                                    imageVector = HermesIcons.Add,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
+
+                            prefs.nodes.forEach { node ->
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                                 )
-                                Text(
-                                    text = stringResource(R.string.settings_add_node),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(start = 6.dp),
+                                val isSelected = node.id == prefs.activeNode?.id
+                                val hasSecret = node.id in uiState.configuredSecretNodeIds
+                                GatewayNodeCompactRow(
+                                    node = node,
+                                    isSelected = isSelected,
+                                    hasStoredSecret = hasSecret,
+                                    isDeleting = node.id in uiState.deletingNodeIds,
+                                    onSelect = { onSelectNode(node.id) },
+                                    onDiagnose = { onOpenDiagnostics(node.id) },
+                                    onEdit = { onOpenEditNodeEditor(node) },
+                                    onDelete = { pendingDeleteNode = node },
                                 )
                             }
-                        }
-                    }
-                }
 
-                if (showDebugFeatures) {
-                    item("mock_mode_switch") {
-                        Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .defaultMinSize(minHeight = 52.dp)
-                                    .toggleable(
-                                        value = prefs.useMockMode,
-                                        role = Role.Switch,
-                                        onValueChange = onToggleMockMode,
-                                    )
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.chat_mock_toggle),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Switch(
-                                    checked = prefs.useMockMode,
-                                    onCheckedChange = null,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                items(prefs.nodes, key = { it.id }) { node ->
-                    val isSelected = node.id == prefs.activeNode?.id
-                    val hasSecret = node.id in uiState.configuredSecretNodeIds
-                    GatewayNodeManagementRow(
-                        node = node,
-                        isSelected = isSelected,
-                        hasStoredSecret = hasSecret,
-                        isDeleting = node.id in uiState.deletingNodeIds,
-                        onSelect = { onSelectNode(node.id) },
-                        onDiagnose = { onOpenDiagnostics(node.id) },
-                        onEdit = { onOpenEditNodeEditor(node) },
-                        onDelete = { pendingDeleteNode = node },
-                    )
-                }
-
-                item("profile_section") {
-                    val appliedMsg = stringResource(R.string.settings_profile_section)
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        HorizontalDivider()
-                        Text(
-                            text = stringResource(R.string.settings_profile_section),
-                            style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.semantics { heading() },
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            OutlinedTextField(
-                                state = profileState,
-                                label = { Text(stringResource(R.string.settings_node_profile_label)) },
-                                textStyle = HermesTheme.codeTypography.inlineCode,
-                                lineLimits = TextFieldLineLimits.SingleLine,
-                                modifier = Modifier.weight(1f),
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                             )
-                            OutlinedButton(
-                                onClick = {
-                                    onApplyProfile(profileState.text.toString(), appliedMsg)
+                            SettingsActionRow(
+                                icon = HermesIcons.Hub,
+                                title = stringResource(R.string.settings_profile_short_label),
+                                subtitle = prefs.activeProfile.ifBlank { "default" },
+                                trailing = {
+                                    if (uiState.isApplyingProfile) {
+                                        HermesCompactSpinner(size = 16.dp)
+                                    } else {
+                                        Icon(
+                                            imageVector = HermesIcons.Edit,
+                                            contentDescription = stringResource(R.string.common_edit),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
                                 },
-                                enabled = !uiState.isApplyingProfile,
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                                modifier = Modifier
-                                    .padding(top = 8.dp)
-                                    .defaultMinSize(minHeight = 56.dp),
-                            ) {
-                                if (uiState.isApplyingProfile) {
-                                    HermesCompactSpinner(
-                                        size = 16.dp,
-                                        modifier = Modifier.padding(end = 6.dp),
-                                    )
-                                }
-                                Text(
-                                    text = stringResource(R.string.settings_profile_apply),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
+                                onClick = { showProfileDialog = true },
+                            )
+
+                            if (showDebugFeatures) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                )
+                                SettingsSwitchRow(
+                                    title = stringResource(R.string.chat_mock_toggle),
+                                    checked = prefs.useMockMode,
+                                    enabled = true,
+                                    onCheckedChange = onToggleMockMode,
                                 )
                             }
                         }
                     }
                 }
 
-                item("approvals_section") {
+                item("approvals_group") {
                     val manualNotice = stringResource(R.string.approval_policy_notice_mode_applied, ApprovalMode.MANUAL.wireValue)
                     val smartNotice = stringResource(R.string.approval_policy_notice_mode_applied, ApprovalMode.SMART.wireValue)
                     val offNotice = stringResource(R.string.approval_policy_notice_mode_applied, ApprovalMode.OFF.wireValue)
                     val isConnected = uiState.connectionState is ConnectionState.Ready
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        HorizontalDivider()
-                        Text(
-                            text = stringResource(R.string.settings_approvals_section),
-                            style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.semantics { heading() },
-                        )
-                        if (!isConnected) {
-                            Text(
-                                text = stringResource(R.string.approval_policy_disconnected_hint),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SettingsSectionHeader(title = stringResource(R.string.settings_approvals_section))
                         GlobalApprovalModeSelector(
                             selectedMode = uiState.approvalMode,
                             enabled = isConnected && !uiState.isUpdatingApprovalMode,
@@ -520,14 +453,21 @@ fun SettingsScreen(
                             },
                         )
                         Text(
-                            text = stringResource(R.string.settings_approvals_session_hint),
+                            text = stringResource(
+                                if (isConnected) {
+                                    R.string.settings_approvals_session_hint
+                                } else {
+                                    R.string.approval_policy_disconnected_hint
+                                },
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp),
                         )
                     }
                 }
 
-                item("notifications_section") {
+                item("notifications_group") {
                     NotificationSettingsSection(
                         prefs = prefs.notifications,
                         permissionGranted = notificationPermissionGranted,
@@ -586,179 +526,150 @@ fun SettingsScreen(
                     )
                 }
 
-                item("appearance_section") {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        HorizontalDivider()
-                        Text(
-                            text = stringResource(R.string.settings_appearance_section),
-                            style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.semantics { heading() },
+                item("appearance_group") {
+                    val removedNotice = stringResource(R.string.settings_code_font_removed_notice)
+                    val presetLabel = when (prefs.codeFontPreset) {
+                        CodeFontPreset.IOSEVKA -> stringResource(R.string.settings_code_font_preset_iosevka)
+                        CodeFontPreset.JETBRAINS_MONO -> stringResource(R.string.settings_code_font_preset_jetbrains)
+                        CodeFontPreset.SOURCE_CODE_PRO -> stringResource(R.string.settings_code_font_preset_source_code_pro)
+                        CodeFontPreset.SYSTEM_MONOSPACE -> stringResource(R.string.settings_code_font_preset_system)
+                        CodeFontPreset.CUSTOM -> stringResource(
+                            R.string.settings_code_font_preset_custom,
+                            prefs.customCodeFontName ?: "Custom",
                         )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            itemVerticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            ToggleButton(
-                                checked = themeMode == HermesThemeMode.System,
-                                onCheckedChange = {
-                                    if (it) onThemeModeChange(HermesThemeMode.System.name)
-                                },
-                                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.theme_mode_system),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                            ToggleButton(
-                                checked = themeMode == HermesThemeMode.Light,
-                                onCheckedChange = {
-                                    if (it) onThemeModeChange(HermesThemeMode.Light.name)
-                                },
-                                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.theme_mode_light),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                            ToggleButton(
-                                checked = themeMode == HermesThemeMode.Dark,
-                                onCheckedChange = {
-                                    if (it) onThemeModeChange(HermesThemeMode.Dark.name)
-                                },
-                                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.theme_mode_dark),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        }
-
-                        Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SettingsSectionHeader(title = stringResource(R.string.settings_appearance_section))
+                        SettingsGroupCard {
                             Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .toggleable(
-                                            value = prefs.dynamicColor,
-                                            role = Role.Switch,
-                                            onValueChange = onDynamicColorChange,
-                                        ),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
+                                val modeOptions = listOf(
+                                    HermesThemeMode.System to R.string.theme_mode_system,
+                                    HermesThemeMode.Light to R.string.theme_mode_light,
+                                    HermesThemeMode.Dark to R.string.theme_mode_dark,
+                                )
+                                SingleChoiceSegmentedButtonRow(
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(
-                                        text = stringResource(R.string.theme_dynamic_color),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Switch(
-                                        checked = prefs.dynamicColor,
-                                        onCheckedChange = null,
-                                    )
+                                    modeOptions.forEachIndexed { index, (mode, labelRes) ->
+                                        SegmentedButton(
+                                            selected = themeMode == mode,
+                                            onClick = { onThemeModeChange(mode.name) },
+                                            shape = SegmentedButtonDefaults.itemShape(
+                                                index = index,
+                                                count = modeOptions.size,
+                                            ),
+                                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                                        ) {
+                                            Text(
+                                                text = stringResource(labelRes),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
                                 }
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .toggleable(
-                                            value = prefs.reducedMotionOverride ?: false,
-                                            role = Role.Switch,
-                                            onValueChange = onReducedMotionChange,
-                                        ),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.theme_reduced_motion),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        modifier = Modifier.weight(1f),
+                            }
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                            )
+                            SettingsSwitchRow(
+                                title = stringResource(R.string.theme_dynamic_color),
+                                checked = prefs.dynamicColor,
+                                enabled = true,
+                                onCheckedChange = onDynamicColorChange,
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                            )
+                            SettingsSwitchRow(
+                                title = stringResource(R.string.theme_reduced_motion),
+                                checked = prefs.reducedMotionOverride ?: false,
+                                enabled = true,
+                                onCheckedChange = onReducedMotionChange,
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                            )
+                            SettingsActionRow(
+                                icon = HermesIcons.SlashCommand,
+                                title = stringResource(R.string.settings_code_font_section),
+                                subtitle = stringResource(
+                                    R.string.settings_code_font_summary,
+                                    presetLabel,
+                                    prefs.codeFontSizeSp,
+                                ),
+                                trailing = {
+                                    Icon(
+                                        imageVector = if (codeFontExpanded) {
+                                            HermesIcons.ExpandLess
+                                        } else {
+                                            HermesIcons.ExpandMore
+                                        },
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
-                                    Switch(
-                                        checked = prefs.reducedMotionOverride ?: false,
-                                        onCheckedChange = null,
-                                    )
-                                }
+                                },
+                                onClick = { codeFontExpanded = !codeFontExpanded },
+                            )
+                            AnimatedVisibility(
+                                visible = codeFontExpanded,
+                                enter = fadeIn() + expandVertically(),
+                                exit = fadeOut() + shrinkVertically(),
+                            ) {
+                                CodeTypographySettingsSection(
+                                    selectedPreset = prefs.codeFontPreset,
+                                    customFontPath = prefs.customCodeFontPath,
+                                    customFontName = prefs.customCodeFontName,
+                                    codeFontSizeSp = prefs.codeFontSizeSp,
+                                    isImportingFont = isImportingFont,
+                                    onSelectPreset = onCodeFontPresetChange,
+                                    onImportCustomFont = { fontPickerLauncher.launch(arrayOf("*/*")) },
+                                    onRemoveCustomFont = {
+                                        CustomFontStorage.deleteCustomFontFile(context, prefs.customCodeFontPath)
+                                        onClearCustomCodeFont(removedNotice)
+                                    },
+                                    onCodeFontSizeChange = onCodeFontSizeChange,
+                                )
                             }
                         }
                     }
                 }
 
-                item("code_font_section") {
-                    val removedNotice = stringResource(R.string.settings_code_font_removed_notice)
-                    CodeTypographySettingsSection(
-                        selectedPreset = prefs.codeFontPreset,
-                        customFontPath = prefs.customCodeFontPath,
-                        customFontName = prefs.customCodeFontName,
-                        codeFontSizeSp = prefs.codeFontSizeSp,
-                        isImportingFont = isImportingFont,
-                        onSelectPreset = onCodeFontPresetChange,
-                        onImportCustomFont = { fontPickerLauncher.launch(arrayOf("*/*")) },
-                        onRemoveCustomFont = {
-                            CustomFontStorage.deleteCustomFontFile(context, prefs.customCodeFontPath)
-                            onClearCustomCodeFont(removedNotice)
-                        },
-                        onCodeFontSizeChange = onCodeFontSizeChange,
-                    )
-                }
-
-                item("tools_section") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        HorizontalDivider()
-                        Text(
-                            text = stringResource(
+                item("tools_group") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SettingsSectionHeader(
+                            title = stringResource(
                                 if (showDebugFeatures) {
                                     R.string.settings_tools_section
                                 } else {
                                     R.string.diagnostics_title
                                 },
                             ),
-                            style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.semantics { heading() },
                         )
-                        OutlinedButton(
-                            onClick = { onOpenDiagnostics(prefs.activeNode?.id) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(minHeight = 48.dp),
-                        ) {
-                            Icon(imageVector = HermesIcons.Diagnostics, contentDescription = null)
-                            Text(
-                                text = stringResource(R.string.settings_open_diagnostics),
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(start = 8.dp),
+                        SettingsGroupCard {
+                            SettingsActionRow(
+                                icon = HermesIcons.Diagnostics,
+                                title = stringResource(R.string.settings_open_diagnostics),
+                                onClick = { onOpenDiagnostics(prefs.activeNode?.id) },
                             )
-                        }
-                        if (showDebugFeatures) {
-                            OutlinedButton(
-                                onClick = onOpenGallery,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .defaultMinSize(minHeight = 48.dp),
-                            ) {
-                                Icon(imageVector = HermesIcons.Palette, contentDescription = null)
-                                Text(
-                                    text = stringResource(R.string.settings_open_gallery),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(start = 8.dp),
+                            if (showDebugFeatures) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                )
+                                SettingsActionRow(
+                                    icon = HermesIcons.Palette,
+                                    title = stringResource(R.string.settings_open_gallery),
+                                    onClick = onOpenGallery,
                                 )
                             }
                         }
@@ -766,6 +677,39 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showProfileDialog) {
+        val appliedMsg = stringResource(R.string.settings_profile_section)
+        AlertDialog(
+            onDismissRequest = { showProfileDialog = false },
+            title = { Text(stringResource(R.string.settings_profile_edit_title)) },
+            text = {
+                OutlinedTextField(
+                    state = profileState,
+                    label = { Text(stringResource(R.string.settings_node_profile_label)) },
+                    textStyle = HermesTheme.codeTypography.inlineCode,
+                    lineLimits = TextFieldLineLimits.SingleLine,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showProfileDialog = false
+                        onApplyProfile(profileState.text.toString(), appliedMsg)
+                    },
+                    enabled = !uiState.isApplyingProfile,
+                ) {
+                    Text(stringResource(R.string.settings_profile_apply))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showProfileDialog = false }) {
+                    Text(stringResource(R.string.common_cancel))
+                }
+            },
+        )
     }
 
     pendingDeleteNode?.let { nodeToDelete ->
@@ -810,9 +754,243 @@ fun SettingsScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GatewayNodeManagementRow(
+private fun SettingsSectionHeader(
+    title: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier
+                .weight(1f)
+                .semantics { heading() },
+        )
+        if (actionLabel != null && onAction != null) {
+            TextButton(
+                onClick = onAction,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            ) {
+                Icon(
+                    imageVector = HermesIcons.Add,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = actionLabel,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 4.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsGroupCard(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    description: String? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 52.dp)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (enabled) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                },
+            )
+            if (!description.isNullOrBlank()) {
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (enabled) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                    },
+                )
+            }
+        }
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = null,
+        )
+    }
+}
+
+@Composable
+private fun SettingsActionRow(
+    icon: ImageVector,
+    title: String,
+    onClick: () -> Unit,
+    subtitle: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 56.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        trailing?.invoke()
+    }
+}
+
+@Composable
+private fun CompactConnectionStatusRow(
+    connectionState: ConnectionState,
+    onDiagnose: () -> Unit,
+) {
+    val extended = HermesTheme.extendedColors
+    val badgeStatus = connectionState.toBadgeStatus()
+    val detail = connectionState.toBadgeDetail()
+    val dotColor = when (badgeStatus) {
+        HermesConnectionStatus.Connected -> extended.success
+        HermesConnectionStatus.Connecting -> MaterialTheme.colorScheme.secondary
+        HermesConnectionStatus.Reconnecting -> extended.warning
+        HermesConnectionStatus.Offline -> MaterialTheme.colorScheme.onSurfaceVariant
+        HermesConnectionStatus.AuthError -> MaterialTheme.colorScheme.error
+        HermesConnectionStatus.Mock -> extended.thinkingAccent
+    }
+    val statusText = stringResource(
+        when (badgeStatus) {
+            HermesConnectionStatus.Connected -> R.string.status_connected
+            HermesConnectionStatus.Connecting -> R.string.status_connecting
+            HermesConnectionStatus.Reconnecting -> R.string.status_reconnecting
+            HermesConnectionStatus.Offline -> R.string.status_offline
+            HermesConnectionStatus.AuthError -> R.string.status_auth_error
+            HermesConnectionStatus.Mock -> R.string.status_mock
+        },
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .background(dotColor, CircleShape),
+        )
+        Text(
+            text = statusText,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (!detail.isNullOrBlank()) {
+            Text(
+                text = detail,
+                style = HermesTheme.codeTypography.telemetry,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(modifier = Modifier.weight(1f))
+        TextButton(
+            onClick = onDiagnose,
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.settings_node_diagnose),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+@Composable
+private fun GatewayNodeCompactRow(
     node: GatewayNodeConfig,
     isSelected: Boolean,
     hasStoredSecret: Boolean,
@@ -823,144 +1001,126 @@ private fun GatewayNodeManagementRow(
     onDelete: () -> Unit,
 ) {
     val isBuiltInMock = node.id == HermesUserPreferences.DEFAULT_MOCK_NODE_ID
-    val border = if (isSelected) {
-        BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
-    } else {
-        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-    }
+    var menuExpanded by remember(node.id) { mutableStateOf(false) }
 
-    Surface(
-        shape = MaterialTheme.shapes.large,
-        color = if (isSelected) {
-            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
-        },
-        border = border,
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onSelect),
+            .defaultMinSize(minHeight = 56.dp)
+            .clickable(onClick = onSelect)
+            .padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        RadioButton(
+            selected = isSelected,
+            onClick = onSelect,
+        )
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                RadioButton(
-                    selected = isSelected,
-                    onClick = onSelect,
+                Text(
+                    text = node.name,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = node.name, style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        text = "${node.baseUrl} · ${node.kind.name} · ${node.authMode.name}",
-                        style = HermesTheme.codeTypography.telemetry,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (isSelected) {
-                    Surface(
-                        shape = MaterialTheme.shapes.extraSmall,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.settings_node_active),
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-            }
-
-            Surface(
-                shape = MaterialTheme.shapes.extraSmall,
-                color = if (hasStoredSecret) {
-                    HermesTheme.extendedColors.successContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainerHighest
-                },
-                contentColor = if (hasStoredSecret) {
-                    HermesTheme.extendedColors.onSuccessContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                if (hasStoredSecret) {
                     Icon(
-                        imageVector = if (hasStoredSecret) HermesIcons.VerifiedUser else HermesIcons.VaultKey,
-                        contentDescription = null,
+                        imageVector = HermesIcons.VaultKey,
+                        contentDescription = stringResource(R.string.settings_node_vault_encrypted),
+                        tint = HermesTheme.extendedColors.success,
                         modifier = Modifier.size(14.dp),
                     )
-                    Text(
-                        text = stringResource(
-                            if (hasStoredSecret) {
-                                R.string.settings_node_vault_encrypted
-                            } else {
-                                R.string.settings_node_vault_empty
-                            },
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
+                }
+            }
+            Text(
+                text = "${node.baseUrl} · ${node.kind.name}",
+                style = HermesTheme.codeTypography.telemetry,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Box {
+            IconButton(
+                onClick = { menuExpanded = true },
+                enabled = !isDeleting,
+                modifier = Modifier.size(48.dp),
+            ) {
+                if (isDeleting) {
+                    HermesCompactSpinner(
+                        size = 16.dp,
+                        contentDescription = stringResource(R.string.common_delete),
+                    )
+                } else {
+                    Icon(
+                        imageVector = HermesIcons.MoreVert,
+                        contentDescription = stringResource(R.string.chat_session_actions),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
             }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically,
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
             ) {
-                OutlinedButton(
-                    onClick = onDiagnose,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.settings_node_diagnose),
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-                if (!isBuiltInMock) {
-                    IconButton(
-                        onClick = onEdit,
-                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                    ) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.settings_node_diagnose)) },
+                    leadingIcon = {
                         Icon(
-                            imageVector = HermesIcons.Edit,
-                            contentDescription = stringResource(R.string.common_edit),
+                            imageVector = HermesIcons.Diagnostics,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
                         )
-                    }
-                    IconButton(
-                        onClick = onDelete,
-                        enabled = !isDeleting,
-                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                    ) {
-                        if (isDeleting) {
-                            HermesCompactSpinner(
-                                size = 18.dp,
-                                contentDescription = stringResource(R.string.common_delete),
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onDiagnose()
+                    },
+                )
+                if (!isBuiltInMock) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.common_edit)) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = HermesIcons.Edit,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
                             )
-                        } else {
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onEdit()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = stringResource(R.string.common_delete),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        },
+                        leadingIcon = {
                             Icon(
                                 imageVector = HermesIcons.Delete,
-                                contentDescription = stringResource(R.string.common_delete),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp),
                             )
-                        }
-                    }
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onDelete()
+                        },
+                    )
                 }
             }
         }
@@ -1274,84 +1434,82 @@ private fun CodeTypographySettingsSection(
             HermesUserPreferences.MAX_CODE_FONT_SIZE_SP,
         )
 
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        HorizontalDivider()
-        Text(
-            text = stringResource(R.string.settings_code_font_section),
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.semantics { heading() },
-        )
-        Text(
-            text = stringResource(R.string.settings_code_font_subtitle),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
-            ToggleButton(
-                checked = selectedPreset == CodeFontPreset.IOSEVKA,
-                onCheckedChange = { if (it) onSelectPreset(CodeFontPreset.IOSEVKA) },
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.settings_code_font_preset_iosevka),
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
-            ToggleButton(
-                checked = selectedPreset == CodeFontPreset.JETBRAINS_MONO,
-                onCheckedChange = { if (it) onSelectPreset(CodeFontPreset.JETBRAINS_MONO) },
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.settings_code_font_preset_jetbrains),
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
-            ToggleButton(
-                checked = selectedPreset == CodeFontPreset.SOURCE_CODE_PRO,
-                onCheckedChange = { if (it) onSelectPreset(CodeFontPreset.SOURCE_CODE_PRO) },
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.settings_code_font_preset_source_code_pro),
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
-            ToggleButton(
-                checked = selectedPreset == CodeFontPreset.SYSTEM_MONOSPACE,
-                onCheckedChange = { if (it) onSelectPreset(CodeFontPreset.SYSTEM_MONOSPACE) },
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.settings_code_font_preset_system),
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
-            if (!customFontPath.isNullOrBlank()) {
-                ToggleButton(
-                    checked = selectedPreset == CodeFontPreset.CUSTOM,
-                    onCheckedChange = { if (it) onSelectPreset(CodeFontPreset.CUSTOM) },
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                ) {
+            FilterChip(
+                selected = selectedPreset == CodeFontPreset.IOSEVKA,
+                onClick = { onSelectPreset(CodeFontPreset.IOSEVKA) },
+                label = {
                     Text(
-                        text = stringResource(
-                            R.string.settings_code_font_preset_custom,
-                            customFontName ?: "Custom Font",
-                        ),
+                        text = stringResource(R.string.settings_code_font_preset_iosevka),
                         maxLines = 1,
                         softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
                     )
-                }
+                },
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            )
+            FilterChip(
+                selected = selectedPreset == CodeFontPreset.JETBRAINS_MONO,
+                onClick = { onSelectPreset(CodeFontPreset.JETBRAINS_MONO) },
+                label = {
+                    Text(
+                        text = stringResource(R.string.settings_code_font_preset_jetbrains),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                },
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            )
+            FilterChip(
+                selected = selectedPreset == CodeFontPreset.SOURCE_CODE_PRO,
+                onClick = { onSelectPreset(CodeFontPreset.SOURCE_CODE_PRO) },
+                label = {
+                    Text(
+                        text = stringResource(R.string.settings_code_font_preset_source_code_pro),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                },
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            )
+            FilterChip(
+                selected = selectedPreset == CodeFontPreset.SYSTEM_MONOSPACE,
+                onClick = { onSelectPreset(CodeFontPreset.SYSTEM_MONOSPACE) },
+                label = {
+                    Text(
+                        text = stringResource(R.string.settings_code_font_preset_system),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                },
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            )
+            if (!customFontPath.isNullOrBlank()) {
+                FilterChip(
+                    selected = selectedPreset == CodeFontPreset.CUSTOM,
+                    onClick = { onSelectPreset(CodeFontPreset.CUSTOM) },
+                    label = {
+                        Text(
+                            text = stringResource(
+                                R.string.settings_code_font_preset_custom,
+                                customFontName ?: "Custom Font",
+                            ),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                )
             }
         }
 
@@ -1360,7 +1518,7 @@ private fun CodeTypographySettingsSection(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
-            OutlinedButton(
+            TextButton(
                 onClick = onImportCustomFont,
                 enabled = !isImportingFont,
                 modifier = Modifier.defaultMinSize(minHeight = 48.dp),
@@ -1379,7 +1537,7 @@ private fun CodeTypographySettingsSection(
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 8.dp),
+                    modifier = Modifier.padding(start = 6.dp),
                 )
             }
             if (!customFontPath.isNullOrBlank()) {
@@ -1402,70 +1560,54 @@ private fun CodeTypographySettingsSection(
             }
         }
 
-        Surface(
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
+        Row(
             modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.settings_code_font_size_label),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        text = stringResource(R.string.settings_code_font_size_value, previewSizeSp),
-                        style = HermesTheme.codeTypography.telemetry,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                Slider(
-                    state = fontSizeSliderState,
-                    onValueChange = { newValue -> fontSizeSliderState.value = newValue },
-                    onValueChangeFinished = {
-                        onCodeFontSizeChange(
-                            fontSizeSliderState.value
-                                .roundToInt()
-                                .coerceIn(
-                                    HermesUserPreferences.MIN_CODE_FONT_SIZE_SP,
-                                    HermesUserPreferences.MAX_CODE_FONT_SIZE_SP,
-                                ),
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Text(
-                    text = stringResource(R.string.settings_code_font_preview_label),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.small,
-                    color = extended.codeSurface,
-                    contentColor = extended.onCodeSurface,
-                    border = BorderStroke(1.dp, extended.codeBorder),
-                ) {
-                    Text(
-                        text = stringResource(R.string.typography_code_sample),
-                        style = HermesTheme.codeTypography.codeBlock.copy(
-                            fontSize = previewSizeSp.sp,
-                            lineHeight = (previewSizeSp + 7).sp,
+            Text(
+                text = stringResource(R.string.settings_code_font_size_label),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                text = stringResource(R.string.settings_code_font_size_value, previewSizeSp),
+                style = HermesTheme.codeTypography.telemetry,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        Slider(
+            state = fontSizeSliderState,
+            onValueChange = { newValue -> fontSizeSliderState.value = newValue },
+            onValueChangeFinished = {
+                onCodeFontSizeChange(
+                    fontSizeSliderState.value
+                        .roundToInt()
+                        .coerceIn(
+                            HermesUserPreferences.MIN_CODE_FONT_SIZE_SP,
+                            HermesUserPreferences.MAX_CODE_FONT_SIZE_SP,
                         ),
-                        modifier = Modifier
-                            .padding(12.dp)
-                            .horizontalScroll(rememberScrollState()),
-                    )
-                }
-            }
+                )
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.small,
+            color = extended.codeSurface,
+            contentColor = extended.onCodeSurface,
+            border = BorderStroke(1.dp, extended.codeBorder),
+        ) {
+            Text(
+                text = stringResource(R.string.typography_code_sample),
+                style = HermesTheme.codeTypography.codeBlock.copy(
+                    fontSize = previewSizeSp.sp,
+                    lineHeight = (previewSizeSp + 7).sp,
+                ),
+                modifier = Modifier
+                    .padding(12.dp)
+                    .horizontalScroll(rememberScrollState()),
+            )
         }
     }
 }
@@ -1480,211 +1622,160 @@ private fun NotificationSettingsSection(
     onUpdateNotificationPrefs: ((NotificationPreferences) -> NotificationPreferences) -> Unit,
     onTestNotification: () -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        HorizontalDivider()
-        Text(
-            text = stringResource(R.string.settings_notifications_section),
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.semantics { heading() },
-        )
-        Text(
-            text = stringResource(R.string.settings_notifications_subtitle),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SettingsSectionHeader(title = stringResource(R.string.settings_notifications_section))
 
-        if (!permissionGranted) {
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+        SettingsGroupCard {
+            if (!permissionGranted) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Icon(
-                            imageVector = HermesIcons.NotificationsOff,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = HermesIcons.NotificationsOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
                             Text(
                                 text = stringResource(R.string.settings_notifications_permission_title),
                                 style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f),
                             )
-                            Text(
-                                text = stringResource(R.string.settings_notifications_permission_body),
-                                style = MaterialTheme.typography.bodySmall,
-                            )
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            TextButton(
+                                onClick = onRequestPermission,
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.settings_notifications_permission_grant),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                            TextButton(
+                                onClick = onOpenSystemNotificationSettings,
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.settings_notifications_permission_settings),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
                         }
                     }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                }
+            }
+
+            SettingsSwitchRow(
+                title = stringResource(R.string.settings_notifications_enable_all),
+                description = stringResource(R.string.settings_notifications_enable_all_desc),
+                checked = prefs.enabled,
+                enabled = true,
+                onCheckedChange = { checked ->
+                    onUpdateNotificationPrefs { it.copy(enabled = checked) }
+                },
+            )
+
+            AnimatedVisibility(
+                visible = prefs.enabled,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    )
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.settings_notifications_approvals),
+                        description = stringResource(R.string.settings_notifications_approvals_desc),
+                        checked = prefs.notifyApprovals,
+                        enabled = true,
+                        onCheckedChange = { checked ->
+                            onUpdateNotificationPrefs { it.copy(notifyApprovals = checked) }
+                        },
+                    )
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.settings_notifications_turn_complete),
+                        description = stringResource(R.string.settings_notifications_turn_complete_desc),
+                        checked = prefs.notifyTurnComplete,
+                        enabled = true,
+                        onCheckedChange = { checked ->
+                            onUpdateNotificationPrefs { it.copy(notifyTurnComplete = checked) }
+                        },
+                    )
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.settings_notifications_turn_error),
+                        description = stringResource(R.string.settings_notifications_turn_error_desc),
+                        checked = prefs.notifyTurnError,
+                        enabled = true,
+                        onCheckedChange = { checked ->
+                            onUpdateNotificationPrefs { it.copy(notifyTurnError = checked) }
+                        },
+                    )
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.settings_notifications_inbox),
+                        description = stringResource(R.string.settings_notifications_inbox_desc),
+                        checked = prefs.notifyInbox,
+                        enabled = true,
+                        onCheckedChange = { checked ->
+                            onUpdateNotificationPrefs { it.copy(notifyInbox = checked) }
+                        },
+                    )
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.settings_notifications_keepalive),
+                        description = stringResource(R.string.settings_notifications_keepalive_desc),
+                        checked = prefs.backgroundKeepAlive,
+                        enabled = true,
+                        onCheckedChange = { checked ->
+                            onUpdateNotificationPrefs { it.copy(backgroundKeepAlive = checked) }
+                        },
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.Start,
                     ) {
-                        Button(
-                            onClick = onRequestPermission,
+                        TextButton(
+                            onClick = onTestNotification,
                             modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                         ) {
-                            Text(
-                                text = stringResource(R.string.settings_notifications_permission_grant),
-                                maxLines = 1,
-                                softWrap = false,
+                            Icon(
+                                imageVector = HermesIcons.NotificationsActive,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
                             )
-                        }
-                        OutlinedButton(
-                            onClick = onOpenSystemNotificationSettings,
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                        ) {
                             Text(
-                                text = stringResource(R.string.settings_notifications_permission_settings),
+                                text = stringResource(R.string.settings_notifications_test),
                                 maxLines = 1,
                                 softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(start = 6.dp),
                             )
                         }
                     }
                 }
             }
         }
-
-        Surface(
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                NotificationSwitchRow(
-                    title = stringResource(R.string.settings_notifications_enable_all),
-                    description = stringResource(R.string.settings_notifications_enable_all_desc),
-                    checked = prefs.enabled,
-                    enabled = true,
-                    onCheckedChange = { checked ->
-                        onUpdateNotificationPrefs { it.copy(enabled = checked) }
-                    },
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-                NotificationSwitchRow(
-                    title = stringResource(R.string.settings_notifications_approvals),
-                    description = stringResource(R.string.settings_notifications_approvals_desc),
-                    checked = prefs.notifyApprovals,
-                    enabled = prefs.enabled,
-                    onCheckedChange = { checked ->
-                        onUpdateNotificationPrefs { it.copy(notifyApprovals = checked) }
-                    },
-                )
-                NotificationSwitchRow(
-                    title = stringResource(R.string.settings_notifications_turn_complete),
-                    description = stringResource(R.string.settings_notifications_turn_complete_desc),
-                    checked = prefs.notifyTurnComplete,
-                    enabled = prefs.enabled,
-                    onCheckedChange = { checked ->
-                        onUpdateNotificationPrefs { it.copy(notifyTurnComplete = checked) }
-                    },
-                )
-                NotificationSwitchRow(
-                    title = stringResource(R.string.settings_notifications_turn_error),
-                    description = stringResource(R.string.settings_notifications_turn_error_desc),
-                    checked = prefs.notifyTurnError,
-                    enabled = prefs.enabled,
-                    onCheckedChange = { checked ->
-                        onUpdateNotificationPrefs { it.copy(notifyTurnError = checked) }
-                    },
-                )
-                NotificationSwitchRow(
-                    title = stringResource(R.string.settings_notifications_inbox),
-                    description = stringResource(R.string.settings_notifications_inbox_desc),
-                    checked = prefs.notifyInbox,
-                    enabled = prefs.enabled,
-                    onCheckedChange = { checked ->
-                        onUpdateNotificationPrefs { it.copy(notifyInbox = checked) }
-                    },
-                )
-                NotificationSwitchRow(
-                    title = stringResource(R.string.settings_notifications_keepalive),
-                    description = stringResource(R.string.settings_notifications_keepalive_desc),
-                    checked = prefs.backgroundKeepAlive,
-                    enabled = prefs.enabled,
-                    onCheckedChange = { checked ->
-                        onUpdateNotificationPrefs { it.copy(backgroundKeepAlive = checked) }
-                    },
-                )
-            }
-        }
-
-        OutlinedButton(
-            onClick = onTestNotification,
-            modifier = Modifier
-                .fillMaxWidth()
-                .defaultMinSize(minHeight = 48.dp),
-        ) {
-            Icon(imageVector = HermesIcons.NotificationsActive, contentDescription = null)
-            Text(
-                text = stringResource(R.string.settings_notifications_test),
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(start = 8.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun NotificationSwitchRow(
-    title: String,
-    description: String,
-    checked: Boolean,
-    enabled: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .defaultMinSize(minHeight = 52.dp)
-            .toggleable(
-                value = checked,
-                enabled = enabled,
-                role = Role.Switch,
-                onValueChange = onCheckedChange,
-            )
-            .padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (enabled) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
-                },
-            )
-            Text(
-                text = description,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (enabled) {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                },
-            )
-        }
-        Switch(
-            checked = checked,
-            enabled = enabled,
-            onCheckedChange = null,
-        )
     }
 }
 

@@ -6,11 +6,14 @@ import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,6 +36,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import moe.okay.hermes_master.core.designsystem.text.AnsiTextParser
 import moe.okay.hermes_master.core.model.ApprovalChoice
 import moe.okay.hermes_master.core.model.ApprovalMode
 import moe.okay.hermes_master.core.model.ApprovalStatus
@@ -193,6 +197,7 @@ class RealHermesClient(
     private val knownInboxSessionIds = ConcurrentHashMap.newKeySet<String>()
     private val pendingSubmitGraceUntilMs = ConcurrentHashMap<String, Long>()
     private val deletedSessionIds = ConcurrentHashMap.newKeySet<String>()
+    private val openSessionSeq = AtomicLong(0L)
 
     @Volatile
     private var hasBaselineInboxSnapshot = false
@@ -284,8 +289,14 @@ class RealHermesClient(
                         _isBootstrapping.value = true
                         try {
                             val sessionsResult = refreshSessionsInternal(triggerActiveListOverlay = false)
-                            refreshInbox()
-                            refreshCommandsCatalog()
+                            scopedScope?.launch { refreshInbox() }
+                            scopedScope?.launch { refreshCommandsCatalog() }
+                            scopedScope?.launch {
+                                if (refreshApprovalMode().isFailure) {
+                                    // Older gateways may omit config.get approvals.mode; snapshot/session.info still updates it.
+                                }
+                            }
+                            launchActiveSessionsOverlayRefresh()
                             val preferredSessionId = currentNode?.let { activeNode ->
                                 runCatching {
                                     preferredSessionIdProvider(activeNode.id, currentProfile)
@@ -307,12 +318,6 @@ class RealHermesClient(
                                     persistSelection = false,
                                     omitMessages = hasLocalMessages && !hasReplayGap,
                                 )
-                            }
-                            launchActiveSessionsOverlayRefresh()
-                            scopedScope?.launch {
-                                if (refreshApprovalMode().isFailure) {
-                                    // Older gateways may omit config.get approvals.mode; snapshot/session.info still updates it.
-                                }
                             }
                         } finally {
                             _isBootstrapping.value = false
@@ -369,29 +374,35 @@ class RealHermesClient(
         refreshSessionsInternal(triggerActiveListOverlay = true)
 
     private suspend fun refreshSessionsInternal(triggerActiveListOverlay: Boolean): Result<List<SessionSummary>> = runCatching {
-        val storedRes = runCatching {
-            wsClient.callRpc(
-                method = "session.list",
-                params = buildJsonObject {
-                    put("profile", currentProfile)
-                    put("scope", "stored")
-                    put("picker", true)
-                    put("limit", SESSION_LIST_LIMIT)
-                },
-            ) as? JsonObject
-        }.getOrNull()
-
-        val liveRes = runCatching {
-            wsClient.callRpc(
-                method = "session.list",
-                params = buildJsonObject {
-                    put("profile", currentProfile)
-                    put("scope", "live")
-                    put("picker", true)
-                    put("limit", SESSION_LIST_LIMIT)
-                },
-            ) as? JsonObject
-        }.getOrNull()
+        val (storedRes, liveRes) = coroutineScope {
+            val storedDeferred = async {
+                runCatching {
+                    wsClient.callRpc(
+                        method = "session.list",
+                        params = buildJsonObject {
+                            put("profile", currentProfile)
+                            put("scope", "stored")
+                            put("picker", true)
+                            put("limit", SESSION_LIST_LIMIT)
+                        },
+                    ) as? JsonObject
+                }.getOrNull()
+            }
+            val liveDeferred = async {
+                runCatching {
+                    wsClient.callRpc(
+                        method = "session.list",
+                        params = buildJsonObject {
+                            put("profile", currentProfile)
+                            put("scope", "live")
+                            put("picker", true)
+                            put("limit", SESSION_LIST_LIMIT)
+                        },
+                    ) as? JsonObject
+                }.getOrNull()
+            }
+            storedDeferred.await() to liveDeferred.await()
+        }
 
         if (storedRes == null && liveRes == null) {
             error("Failed to fetch session list from gateway")
@@ -500,7 +511,13 @@ class RealHermesClient(
         persistSelection: Boolean,
         omitMessages: Boolean = false,
     ): Result<SessionSummary> = runCatching {
-        if (!omitMessages) {
+        val requestSeq = openSessionSeq.incrementAndGet()
+        val hasCachedMessages = !_messagesBySession.value[sessionId].isNullOrEmpty()
+        if (persistSelection) {
+            _activeSessionId.value = sessionId
+        }
+        val showLoading = !omitMessages && !hasCachedMessages
+        if (showLoading) {
             _loadingSessionId.value = sessionId
         }
         try {
@@ -526,15 +543,17 @@ class RealHermesClient(
                 replayGapDetected = if (omitMessages) existing?.replayGapDetected ?: false else false,
             )
             subscribedSessions.add(summary.sessionId)
-            _activeSessionId.value = summary.sessionId
             upsertSessionSummary(summary)
             updateStreamWatermarkFromSnapshot(summary.sessionId, res)
             if (!omitMessages) {
                 hydrateSnapshotMessages(summary.sessionId, res, snapshotRunning = summary.running)
             }
             restorePendingRequestsFromSnapshot(summary.sessionId, res)
-            if (persistSelection) {
-                persistActiveSession(summary.sessionId)
+            if (openSessionSeq.get() == requestSeq) {
+                _activeSessionId.value = summary.sessionId
+                if (persistSelection) {
+                    persistActiveSession(summary.sessionId)
+                }
             }
             syncWsTurnActive()
             summary
@@ -548,9 +567,27 @@ class RealHermesClient(
     override suspend fun setSessionPinned(sessionId: String, pinned: Boolean): Result<SessionSummary> = runCatching {
         val node = requireNode()
         val secret = credentialVault.getSecret(node.id)
-        val existing = _sessions.value.firstOrNull { it.sessionId == sessionId }
-        val updatedRevision = patchPinnedWithFencedRetry(node, secret, sessionId, pinned)
-            ?: mutatePinOverWebSocket(sessionId, pinned, existing)
+        val previousSessions = _sessions.value
+        val existing = previousSessions.firstOrNull { it.sessionId == sessionId }
+        val optimisticSummary = existing?.copy(pinned = pinned) ?: SessionSummary(
+            sessionId = sessionId,
+            title = sessionId,
+            profile = currentProfile,
+            pinned = pinned,
+        )
+        _sessions.update { list ->
+            val mapped = list.map { session ->
+                if (session.sessionId == sessionId) session.copy(pinned = pinned) else session
+            }
+            SessionOrdering.sortForDisplay(mapped)
+        }
+        val updatedRevision = try {
+            patchPinnedWithFencedRetry(node, secret, sessionId, pinned)
+                ?: mutatePinOverWebSocket(sessionId, pinned, existing)
+        } catch (t: Throwable) {
+            _sessions.value = previousSessions
+            throw t
+        }
 
         var updatedSummary: SessionSummary? = null
         _sessions.update { list ->
@@ -566,14 +603,7 @@ class RealHermesClient(
             }
             SessionOrdering.sortForDisplay(mapped)
         }
-        updatedSummary ?: existing?.copy(pinned = pinned, revision = updatedRevision ?: existing.revision)
-            ?: SessionSummary(
-                sessionId = sessionId,
-                title = sessionId,
-                profile = currentProfile,
-                pinned = pinned,
-                revision = updatedRevision ?: 0L,
-            )
+        updatedSummary ?: optimisticSummary.copy(revision = updatedRevision ?: optimisticSummary.revision)
     }
 
     override suspend fun deleteSession(sessionId: String): Result<Unit> = runCatching {
@@ -762,14 +792,89 @@ class RealHermesClient(
         text: String,
         attachments: List<OutgoingAttachmentPayload>,
         legacyTruncate: LegacyTruncateParams?,
+        displayContentOverride: String? = null,
     ): Result<Unit> = runCatching {
+        val isCanonical = (wsClient.connectionState.value as? ConnectionState.Ready)?.sessionAuthority == true
+        val canOptimisticallyAppendEarly = attachments.isEmpty() && legacyTruncate == null
+        var earlyUserMsg: ChatMessage? = null
+        var previousSessionList: List<SessionSummary>? = null
+        val submitTimeMs = nowMs()
+
+        suspend fun markOptimisticRunning() {
+            pendingSubmitGraceUntilMs[sessionId] = submitTimeMs + SUBMIT_RUNNING_GRACE_MS
+            _sessions.update { list ->
+                val maxExistingUpdatedAt = list.maxOfOrNull { it.updatedAtEpochMs } ?: 0L
+                val bumpedUpdatedAt = maxOf(submitTimeMs, maxExistingUpdatedAt + 1L)
+                val updated = list.map {
+                    if (it.sessionId == sessionId) {
+                        it.copy(
+                            running = true,
+                            unread = false,
+                            waitingForInput = false,
+                            runningSinceEpochMs = it.runningSinceEpochMs.takeIf { ts -> ts > 0L } ?: submitTimeMs,
+                            updatedAtEpochMs = bumpedUpdatedAt,
+                        )
+                    } else {
+                        it
+                    }
+                }
+                SessionOrdering.sortForDisplay(updated)
+            }
+            persistActiveSession(sessionId)
+            syncWsTurnActive()
+        }
+
+        if (canOptimisticallyAppendEarly) {
+            clearInterruptSuppression(sessionId)
+            val cleanEarlyText = text.trim()
+            val displayText = displayContentOverride?.takeIf { it.isNotBlank() } ?: cleanEarlyText
+            earlyUserMsg = ChatMessage(
+                id = "u-${UUID.randomUUID()}",
+                sessionId = sessionId,
+                role = ChatRole.USER,
+                content = displayText,
+                status = MessageStatus.COMPLETE,
+                createdAtEpochMs = submitTimeMs,
+            )
+            previousSessionList = _sessions.value
+            appendMessage(sessionId, earlyUserMsg)
+            markOptimisticRunning()
+        }
+
         if (sessionId !in subscribedSessions) {
-            val openError = openSessionInternal(sessionId, persistSelection = true).exceptionOrNull()
-            if (openError != null) throw openError
+            val hadCachedBeforeOpen = _messagesBySession.value[sessionId].orEmpty().any { it.id != earlyUserMsg?.id }
+            val openError = openSessionInternal(
+                sessionId = sessionId,
+                persistSelection = true,
+                omitMessages = canOptimisticallyAppendEarly && hadCachedBeforeOpen,
+            ).exceptionOrNull()
+            if (openError != null) {
+                if (earlyUserMsg != null) {
+                    pendingSubmitGraceUntilMs.remove(sessionId)
+                    previousSessionList?.let { _sessions.value = it }
+                    syncWsTurnActive()
+                    _messagesBySession.update { map ->
+                        val list = map[sessionId].orEmpty().map { msg ->
+                            if (msg.id == earlyUserMsg.id) {
+                                msg.copy(
+                                    status = MessageStatus.ERROR,
+                                    errorMessage = openError.message ?: "Prompt submit failed",
+                                )
+                            } else {
+                                msg
+                            }
+                        }
+                        map + (sessionId to list)
+                    }
+                }
+                throw openError
+            }
+            if (earlyUserMsg != null && _messagesBySession.value[sessionId].orEmpty().none { it.id == earlyUserMsg.id }) {
+                appendMessage(sessionId, earlyUserMsg)
+            }
         }
         clearInterruptSuppression(sessionId)
 
-        val isCanonical = (wsClient.connectionState.value as? ConnectionState.Ready)?.sessionAuthority == true
         val canonicalImages = mutableListOf<Pair<String, String>>()
         val fileRefs = mutableListOf<String>()
         val uploadedChatAttachments = mutableListOf<ChatAttachment>()
@@ -878,39 +983,39 @@ class RealHermesClient(
 
         val cleanUserText = text.trim()
         val wireText = (fileRefs + listOfNotNull(cleanUserText.takeIf { it.isNotEmpty() })).joinToString("\n")
-
-        val userMsg = ChatMessage(
+        val userMsg = earlyUserMsg ?: ChatMessage(
             id = "u-${UUID.randomUUID()}",
             sessionId = sessionId,
             role = ChatRole.USER,
-            content = cleanUserText,
+            content = displayContentOverride?.takeIf { it.isNotBlank() } ?: cleanUserText,
             attachments = uploadedChatAttachments,
             status = MessageStatus.COMPLETE,
             createdAtEpochMs = nowMs(),
-        )
-        appendMessage(sessionId, userMsg)
-        val submitTimeMs = nowMs()
-        pendingSubmitGraceUntilMs[sessionId] = submitTimeMs + SUBMIT_RUNNING_GRACE_MS
-        _sessions.update { list ->
-            val maxExistingUpdatedAt = list.maxOfOrNull { it.updatedAtEpochMs } ?: 0L
-            val bumpedUpdatedAt = maxOf(submitTimeMs, maxExistingUpdatedAt + 1L)
-            val updated = list.map {
-                if (it.sessionId == sessionId) {
-                    it.copy(
-                        running = true,
-                        unread = false,
-                        waitingForInput = false,
-                        runningSinceEpochMs = it.runningSinceEpochMs.takeIf { ts -> ts > 0L } ?: submitTimeMs,
-                        updatedAtEpochMs = bumpedUpdatedAt,
-                    )
-                } else {
-                    it
+        ).also { msg ->
+            appendMessage(sessionId, msg)
+            val lateSubmitMs = nowMs()
+            pendingSubmitGraceUntilMs[sessionId] = lateSubmitMs + SUBMIT_RUNNING_GRACE_MS
+            _sessions.update { list ->
+                val maxExistingUpdatedAt = list.maxOfOrNull { it.updatedAtEpochMs } ?: 0L
+                val bumpedUpdatedAt = maxOf(lateSubmitMs, maxExistingUpdatedAt + 1L)
+                val updated = list.map {
+                    if (it.sessionId == sessionId) {
+                        it.copy(
+                            running = true,
+                            unread = false,
+                            waitingForInput = false,
+                            runningSinceEpochMs = it.runningSinceEpochMs.takeIf { ts -> ts > 0L } ?: lateSubmitMs,
+                            updatedAtEpochMs = bumpedUpdatedAt,
+                        )
+                    } else {
+                        it
+                    }
                 }
+                SessionOrdering.sortForDisplay(updated)
             }
-            SessionOrdering.sortForDisplay(updated)
+            persistActiveSession(sessionId)
+            syncWsTurnActive()
         }
-        persistActiveSession(sessionId)
-        syncWsTurnActive()
 
         val params = buildJsonObject {
             put("session_id", sessionId)
@@ -1405,26 +1510,45 @@ class RealHermesClient(
     }
 
     override suspend fun setApprovalMode(mode: ApprovalMode): Result<ApprovalMode> = runCatching {
-        val previous = _approvalMode.value
-        val res = wsClient.callRpc(
-            method = "config.set",
-            params = buildJsonObject {
-                put("key", "approvals.mode")
-                put("value", mode.wireValue)
-                put("profile", currentProfile)
-            },
-        ) as? JsonObject ?: error("Invalid config.set response for approvals.mode")
+        val previousMode = _approvalMode.value
+        val previousSessions = _sessions.value
+        _approvalMode.value = mode
+        if (mode == ApprovalMode.OFF) {
+            _sessions.update { list -> list.map { it.copy(yolo = true) } }
+        } else if (previousMode == ApprovalMode.OFF) {
+            _sessions.update { list -> list.map { it.copy(yolo = false) } }
+        }
+        val res = try {
+            wsClient.callRpc(
+                method = "config.set",
+                params = buildJsonObject {
+                    put("key", "approvals.mode")
+                    put("value", mode.wireValue)
+                    put("profile", currentProfile)
+                },
+            ) as? JsonObject ?: error("Invalid config.set response for approvals.mode")
+        } catch (t: Throwable) {
+            _approvalMode.value = previousMode
+            _sessions.value = previousSessions
+            throw t
+        }
         val applied = ApprovalMode.fromWire(res.str("value")) ?: mode
         _approvalMode.value = applied
         if (applied == ApprovalMode.OFF) {
             _sessions.update { list -> list.map { it.copy(yolo = true) } }
-        } else if (previous == ApprovalMode.OFF) {
+        } else if (previousMode == ApprovalMode.OFF) {
             _sessions.update { list -> list.map { it.copy(yolo = false) } }
         }
         applied
     }
 
     override suspend fun setSessionYolo(sessionId: String, enabled: Boolean): Result<Boolean> = runCatching {
+        val previousSessions = _sessions.value
+        val optimisticEffective = enabled || _approvalMode.value == ApprovalMode.OFF
+        _sessions.update { list ->
+            list.map { if (it.sessionId == sessionId) it.copy(yolo = optimisticEffective) else it }
+        }
+
         suspend fun sendYoloSet(): JsonObject {
             return wsClient.callRpc(
                 method = "config.set",
@@ -1438,15 +1562,20 @@ class RealHermesClient(
         }
 
         val res = try {
-            sendYoloSet()
-        } catch (rpcError: HermesRpcException) {
-            if (rpcError.code == 4001) {
-                val resumeErr = openSessionInternal(sessionId, persistSelection = false).exceptionOrNull()
-                if (resumeErr != null) throw resumeErr
+            try {
                 sendYoloSet()
-            } else {
-                throw rpcError
+            } catch (rpcError: HermesRpcException) {
+                if (rpcError.code == 4001) {
+                    val resumeErr = openSessionInternal(sessionId, persistSelection = false).exceptionOrNull()
+                    if (resumeErr != null) throw resumeErr
+                    sendYoloSet()
+                } else {
+                    throw rpcError
+                }
             }
+        } catch (t: Throwable) {
+            _sessions.value = previousSessions
+            throw t
         }
         val active = parseBooleanWord(res.str("value")) ?: enabled
         val effective = active || _approvalMode.value == ApprovalMode.OFF
@@ -1483,38 +1612,546 @@ class RealHermesClient(
     override suspend fun dispatchSlashCommand(
         command: String,
         sessionId: String?,
+    ): Result<SlashDispatchResult> = dispatchSlashCommandInternal(command = command, sessionId = sessionId, depth = 0)
+
+    private suspend fun dispatchSlashCommandInternal(
+        command: String,
+        sessionId: String?,
+        depth: Int,
     ): Result<SlashDispatchResult> = runCatching {
+        if (depth > 4) {
+            error("Slash command alias recursion limit exceeded")
+        }
         val trimmed = command.trim()
         val splitIdx = trimmed.indexOfFirst { it.isWhitespace() }
         val name = if (splitIdx > 0) trimmed.substring(0, splitIdx) else trimmed
         val arg = if (splitIdx > 0) trimmed.substring(splitIdx).trim() else ""
-        val lowerName = name.lowercase()
+        val base = name.removePrefix("/").lowercase()
 
-        if (lowerName == "/yolo") {
-            return@runCatching dispatchYoloSlashCommand(arg = arg, sessionId = sessionId)
+        when (base) {
+            "yolo" -> {
+                val result = dispatchYoloSlashCommand(arg = arg, sessionId = sessionId)
+                val targetSid = sessionId ?: _activeSessionId.value
+                if (!targetSid.isNullOrBlank() && !result.notice.isNullOrBlank()) {
+                    appendSystemNoticeMessage(targetSid, result.notice)
+                    return@runCatching result.copy(appendedToTranscript = true)
+                }
+                return@runCatching result
+            }
+
+            "approvals" -> return@runCatching dispatchApprovalsSlashCommand(arg = arg)
+
+            "new", "reset", "clear" -> {
+                val created = createSession(title = arg.takeIf { it.isNotBlank() }).getOrThrow()
+                val msg = "Started new session: ${created.title}"
+                return@runCatching SlashDispatchResult(type = "exec", output = msg, notice = msg, name = "/$base")
+            }
+
+            "stop" -> {
+                val targetSid = ensureTargetSessionId(sessionId)
+                val lines = mutableListOf<String>()
+                interruptSession(targetSid)
+                    .onSuccess { lines.add("Stopped the active turn.") }
+                    .onFailure { lines.add("Could not stop the active turn: ${it.message}") }
+                runCatching {
+                    wsClient.callRpc(
+                        method = "process.stop",
+                        params = buildJsonObject { put("session_id", targetSid) },
+                    ) as? JsonObject
+                }.onSuccess { res ->
+                    val summary = res?.let { formatJsonSummary(it) }.orEmpty()
+                    if (summary.isNotBlank()) lines.add(summary)
+                }
+                val notice = lines.joinToString("\n").ifBlank { "Stopped." }
+                return@runCatching SlashDispatchResult(type = "exec", output = notice, notice = notice, name = "/stop")
+            }
+
+            "title" -> {
+                val targetSid = ensureTargetSessionId(sessionId)
+                val res = try {
+                    wsClient.callRpc(
+                        method = "session.title",
+                        params = buildJsonObject {
+                            put("session_id", targetSid)
+                            put("title", arg)
+                        },
+                    ) as? JsonObject ?: JsonObject(emptyMap())
+                } catch (rpcErr: HermesRpcException) {
+                    if (rpcErr.code == GatewayErrorCodes.METHOD_NOT_FOUND) {
+                        return@runCatching execGatewaySlashCommand(trimmed, base, arg, targetSid, depth)
+                    }
+                    throw rpcErr
+                }
+                val finalTitle = (res.str("title") ?: arg).trim()
+                if (finalTitle.isNotEmpty()) {
+                    _sessions.update { list ->
+                        list.map { if (it.sessionId == targetSid) it.copy(title = finalTitle) else it }
+                    }
+                }
+                val notice = if (finalTitle.isNotEmpty()) "Session title set to: $finalTitle" else "Session title cleared"
+                return@runCatching SlashDispatchResult(type = "exec", output = notice, notice = notice, name = "/title")
+            }
+
+            "status" -> {
+                val targetSid = ensureTargetSessionId(sessionId)
+                val res = try {
+                    wsClient.callRpc(
+                        method = "session.status",
+                        params = buildJsonObject { put("session_id", targetSid) },
+                    ) as? JsonObject ?: JsonObject(emptyMap())
+                } catch (rpcErr: HermesRpcException) {
+                    if (rpcErr.code == GatewayErrorCodes.METHOD_NOT_FOUND) {
+                        return@runCatching execGatewaySlashCommand(trimmed, base, arg, targetSid, depth)
+                    }
+                    throw rpcErr
+                }
+                val output = formatJsonSummary(res).ifBlank { "/status: no output" }
+                appendSystemNoticeMessage(targetSid, "$trimmed\n$output")
+                return@runCatching SlashDispatchResult(
+                    type = "exec",
+                    output = output,
+                    name = "/status",
+                    appendedToTranscript = true,
+                )
+            }
+
+            "compress", "compact" -> {
+                val targetSid = ensureTargetSessionId(sessionId)
+                val res = try {
+                    wsClient.callRpc(
+                        method = "session.compress",
+                        params = buildJsonObject {
+                            put("session_id", targetSid)
+                            if (arg.isNotBlank()) put("focus_topic", arg)
+                        },
+                        timeoutMs = 180_000L,
+                    ) as? JsonObject ?: JsonObject(emptyMap())
+                } catch (rpcErr: HermesRpcException) {
+                    if (rpcErr.code == GatewayErrorCodes.METHOD_NOT_FOUND) {
+                        return@runCatching execGatewaySlashCommand(trimmed, base, arg, targetSid, depth)
+                    }
+                    throw rpcErr
+                }
+                if (res["messages"] is JsonArray) {
+                    hydrateSnapshotMessages(targetSid, res)
+                }
+                val summaryObj = res["summary"] as? JsonObject
+                val hostAckObj = res["host_ack"] as? JsonObject
+                val lines = buildList {
+                    summaryObj?.str("headline")?.takeIf { it.isNotBlank() }?.let(::add)
+                    summaryObj?.str("token_line")?.takeIf { it.isNotBlank() }?.let(::add)
+                    summaryObj?.str("note")?.takeIf { it.isNotBlank() }?.let(::add)
+                    if (isEmpty()) {
+                        hostAckObj?.str("output")?.takeIf { it.isNotBlank() }?.let(::add)
+                            ?: res.str("message")?.takeIf { it.isNotBlank() }?.let(::add)
+                            ?: res["removed"]?.let { it as? JsonPrimitive }?.intOrNull?.let { removed ->
+                                add(if (removed > 0) "Compressed $removed messages" else "Nothing to compress")
+                            }
+                            ?: add(formatJsonSummary(res).ifBlank { "Compression requested." })
+                    }
+                }
+                val output = lines.joinToString("\n")
+                appendSystemNoticeMessage(targetSid, output)
+                return@runCatching SlashDispatchResult(
+                    type = "exec",
+                    output = output,
+                    notice = lines.firstOrNull(),
+                    name = "/$base",
+                    appendedToTranscript = true,
+                )
+            }
+
+            "reasoning" -> {
+                val targetSid = ensureTargetSessionId(sessionId)
+                val res = try {
+                    if (arg.isBlank()) {
+                        wsClient.callRpc(
+                            method = "config.get",
+                            params = buildJsonObject {
+                                put("key", "reasoning")
+                                put("session_id", targetSid)
+                            },
+                        ) as? JsonObject ?: JsonObject(emptyMap())
+                    } else {
+                        wsClient.callRpc(
+                            method = "config.set",
+                            params = buildJsonObject {
+                                put("key", "reasoning")
+                                put("value", arg)
+                                put("session_id", targetSid)
+                            },
+                        ) as? JsonObject ?: JsonObject(emptyMap())
+                    }
+                } catch (rpcErr: HermesRpcException) {
+                    if (rpcErr.code == GatewayErrorCodes.METHOD_NOT_FOUND) {
+                        return@runCatching execGatewaySlashCommand(trimmed, base, arg, targetSid, depth)
+                    }
+                    throw rpcErr
+                }
+                val output = if (arg.isBlank()) {
+                    "reasoning: ${res.str("value") ?: "medium"} · display ${res.str("display") ?: "hide"}"
+                } else {
+                    val value = res.str("value") ?: arg
+                    if (res.str("status") == "deferred") {
+                        "reasoning: $value (applies next turn)"
+                    } else {
+                        "reasoning: $value"
+                    }
+                }
+                appendSystemNoticeMessage(targetSid, output)
+                return@runCatching SlashDispatchResult(
+                    type = "exec",
+                    output = output,
+                    name = "/reasoning",
+                    appendedToTranscript = true,
+                )
+            }
+
+            "help" -> {
+                if (_slashCommands.value.isEmpty()) {
+                    refreshCommandsCatalog()
+                }
+                val grouped = _slashCommands.value
+                    .groupBy { it.category.ifBlank { "general" } }
+                    .entries
+                    .sortedBy { it.key }
+                val output = if (grouped.isEmpty()) {
+                    "No gateway slash commands advertised."
+                } else {
+                    buildString {
+                        grouped.forEachIndexed { idx, (category, items) ->
+                            if (idx > 0) append("\n\n")
+                            append("[")
+                            append(category)
+                            append("]\n")
+                            items.forEachIndexed { itemIdx, item ->
+                                if (itemIdx > 0) append('\n')
+                                append(item.name)
+                                if (item.description.isNotBlank()) {
+                                    append(" — ")
+                                    append(item.description)
+                                }
+                            }
+                        }
+                    }
+                }
+                val targetSid = sessionId ?: _activeSessionId.value
+                if (!targetSid.isNullOrBlank()) {
+                    appendSystemNoticeMessage(targetSid, output)
+                }
+                return@runCatching SlashDispatchResult(
+                    type = "exec",
+                    output = output,
+                    name = "/help",
+                    appendedToTranscript = !targetSid.isNullOrBlank(),
+                )
+            }
+
+            "steer", "s" -> {
+                if (arg.isBlank()) {
+                    error("Usage: /$base <message>")
+                }
+                val targetSid = ensureTargetSessionId(sessionId)
+                steerSession(targetSid, arg).getOrThrow()
+                return@runCatching SlashDispatchResult(
+                    type = "exec",
+                    output = "Steered active turn.",
+                    notice = "Steered active turn.",
+                    name = "/$base",
+                )
+            }
+
+            "undo" -> {
+                val targetSid = ensureTargetSessionId(sessionId)
+                val lastUser = _messagesBySession.value[targetSid]
+                    .orEmpty()
+                    .lastOrNull { it.role == ChatRole.USER }
+                    ?: error("No user message to undo in this session")
+                val restoredText = rewindToMessage(targetSid, lastUser.id).getOrThrow()
+                return@runCatching SlashDispatchResult(
+                    type = "prefill",
+                    message = restoredText,
+                    notice = "Rewound last turn",
+                    name = "/undo",
+                )
+            }
+
+            "retry" -> {
+                val targetSid = ensureTargetSessionId(sessionId)
+                val lastUser = _messagesBySession.value[targetSid]
+                    .orEmpty()
+                    .lastOrNull { it.role == ChatRole.USER }
+                    ?: error("No user message to retry in this session")
+                editAndResendMessage(targetSid, lastUser.id, lastUser.content).getOrThrow()
+                return@runCatching SlashDispatchResult(
+                    type = "send",
+                    display = lastUser.content,
+                    name = "/retry",
+                    appendedToTranscript = true,
+                )
+            }
+
+            "btw" -> {
+                if (arg.isBlank()) {
+                    error("Usage: /btw <question>")
+                }
+                val targetSid = ensureTargetSessionId(sessionId)
+                val res = try {
+                    wsClient.callRpc(
+                        method = "prompt.btw",
+                        params = buildJsonObject {
+                            put("session_id", targetSid)
+                            put("text", arg)
+                        },
+                    ) as? JsonObject ?: JsonObject(emptyMap())
+                } catch (rpcErr: HermesRpcException) {
+                    if (rpcErr.code == GatewayErrorCodes.METHOD_NOT_FOUND) {
+                        return@runCatching execGatewaySlashCommand(trimmed, base, arg, targetSid, depth)
+                    }
+                    throw rpcErr
+                }
+                val taskId = res.str("task_id")
+                val output = if (!taskId.isNullOrBlank()) {
+                    "btw $taskId — answering from a conversation snapshot"
+                } else {
+                    "btw — answering from a conversation snapshot"
+                }
+                appendSystemNoticeMessage(targetSid, output)
+                return@runCatching SlashDispatchResult(
+                    type = "exec",
+                    output = output,
+                    name = "/btw",
+                    appendedToTranscript = true,
+                )
+            }
+
+            "bg", "background" -> {
+                if (arg.isBlank()) {
+                    error("Usage: /$base <prompt>")
+                }
+                val targetSid = ensureTargetSessionId(sessionId)
+                val res = try {
+                    wsClient.callRpc(
+                        method = "prompt.background",
+                        params = buildJsonObject {
+                            put("session_id", targetSid)
+                            put("text", arg)
+                        },
+                    ) as? JsonObject ?: JsonObject(emptyMap())
+                } catch (rpcErr: HermesRpcException) {
+                    if (rpcErr.code == GatewayErrorCodes.METHOD_NOT_FOUND) {
+                        return@runCatching execGatewaySlashCommand(trimmed, base, arg, targetSid, depth)
+                    }
+                    throw rpcErr
+                }
+                val taskId = res.str("task_id")
+                val output = if (!taskId.isNullOrBlank()) {
+                    "Background task $taskId started."
+                } else {
+                    "Background task started."
+                }
+                appendSystemNoticeMessage(targetSid, output)
+                return@runCatching SlashDispatchResult(
+                    type = "exec",
+                    output = output,
+                    name = "/$base",
+                    appendedToTranscript = true,
+                )
+            }
+
+            "agents", "tasks" -> {
+                val targetSid = ensureTargetSessionId(sessionId)
+                val res = try {
+                    wsClient.callRpc(
+                        method = "agents.list",
+                        params = buildJsonObject { put("session_id", targetSid) },
+                    ) as? JsonObject ?: JsonObject(emptyMap())
+                } catch (rpcErr: HermesRpcException) {
+                    if (rpcErr.code == GatewayErrorCodes.METHOD_NOT_FOUND) {
+                        return@runCatching execGatewaySlashCommand(trimmed, base, arg, targetSid, depth)
+                    }
+                    throw rpcErr
+                }
+                val output = formatJsonSummary(res).ifBlank { "No active subagents or background tasks." }
+                appendSystemNoticeMessage(targetSid, output)
+                return@runCatching SlashDispatchResult(
+                    type = "exec",
+                    output = output,
+                    name = "/$base",
+                    appendedToTranscript = true,
+                )
+            }
         }
-        if (lowerName == "/approvals") {
-            return@runCatching dispatchApprovalsSlashCommand(arg = arg)
+
+        val targetSid = ensureTargetSessionId(sessionId)
+        execGatewaySlashCommand(trimmed, base, arg, targetSid, depth)
+    }
+
+    private suspend fun ensureTargetSessionId(sessionId: String?): String {
+        val candidate = sessionId?.takeIf { it.isNotBlank() } ?: _activeSessionId.value?.takeIf { it.isNotBlank() }
+        if (candidate != null) return candidate
+        return createSession().getOrThrow().sessionId
+    }
+
+    private suspend fun execGatewaySlashCommand(
+        trimmed: String,
+        base: String,
+        arg: String,
+        targetSid: String,
+        depth: Int,
+    ): SlashDispatchResult {
+        if (targetSid !in subscribedSessions) {
+            openSessionInternal(targetSid, persistSelection = true).getOrThrow()
         }
 
-        val res = wsClient.callRpc(
-            method = "command.dispatch",
-            params = buildJsonObject {
-                put("name", name)
-                if (arg.isNotEmpty()) put("arg", arg)
-                if (sessionId != null) put("session_id", sessionId)
-                put("profile", currentProfile)
-            },
-        ) as? JsonObject ?: JsonObject(emptyMap())
+        var slashExecError: Throwable? = null
+        val res = try {
+            wsClient.callRpc(
+                method = "slash.exec",
+                params = buildJsonObject {
+                    put("session_id", targetSid)
+                    put("command", trimmed.removePrefix("/"))
+                    put("profile", currentProfile)
+                },
+                timeoutMs = 60_000L,
+            ) as? JsonObject ?: JsonObject(emptyMap())
+        } catch (err: Throwable) {
+            slashExecError = err
+            try {
+                wsClient.callRpc(
+                    method = "command.dispatch",
+                    params = buildJsonObject {
+                        put("name", base)
+                        if (arg.isNotEmpty()) put("arg", arg)
+                        put("session_id", targetSid)
+                        put("profile", currentProfile)
+                    },
+                    timeoutMs = 60_000L,
+                ) as? JsonObject ?: JsonObject(emptyMap())
+            } catch (dispatchErr: Throwable) {
+                val msg = dispatchErr.message.orEmpty()
+                if (slashExecError != null &&
+                    Regex("""not a quick/plugin/(?:bundle/)?skill command""", RegexOption.IGNORE_CASE).containsMatchIn(msg)
+                ) {
+                    throw slashExecError
+                }
+                throw dispatchErr
+            }
+        }
 
-        SlashDispatchResult(
-            type = res.str("type") ?: "exec",
-            output = res.str("output"),
+        val resultType = res.str("type") ?: "exec"
+        val warning = res.str("warning")?.takeIf { it.isNotBlank() }
+        val notice = res.str("notice")?.takeIf { it.isNotBlank() }
+
+        if (resultType == "alias") {
+            val target = res.str("target")?.takeIf { it.isNotBlank() }
+            if (target != null) {
+                val rewritten = "/${target.removePrefix("/")}" + if (arg.isNotBlank()) " $arg" else ""
+                return dispatchSlashCommandInternal(rewritten, targetSid, depth + 1).getOrThrow()
+            }
+        }
+
+        if (resultType in setOf("send", "skill", "bundle")) {
+            val message = res.str("message")?.trim().orEmpty()
+            if (message.isNotEmpty()) {
+                if (notice != null) {
+                    appendSystemNoticeMessage(targetSid, notice)
+                }
+                val displayText = res.str("display")?.takeIf { it.isNotBlank() } ?: trimmed
+                sendPromptInternal(
+                    sessionId = targetSid,
+                    text = message,
+                    attachments = emptyList(),
+                    legacyTruncate = null,
+                    displayContentOverride = displayText,
+                ).getOrThrow()
+                return SlashDispatchResult(
+                    type = resultType,
+                    display = displayText,
+                    message = message,
+                    name = res.str("name") ?: "/$base",
+                    notice = notice,
+                    warning = warning,
+                    appendedToTranscript = true,
+                )
+            }
+        }
+
+        if (resultType == "prefill") {
+            if (notice != null) {
+                appendSystemNoticeMessage(targetSid, notice)
+            }
+            return SlashDispatchResult(
+                type = "prefill",
+                message = res.str("message"),
+                name = res.str("name") ?: "/$base",
+                notice = notice,
+                warning = warning,
+            )
+        }
+
+        val rawOutput = res.str("output")
+            ?: res.str("message")
+            ?: notice
+            ?: formatJsonSummary(res).ifBlank { "/$base: no output" }
+        val stripped = AnsiTextParser.stripAnsi(rawOutput).trim()
+        val fullOutput = if (warning != null) {
+            "warning: ${AnsiTextParser.stripAnsi(warning).trim()}\n$stripped"
+        } else {
+            stripped
+        }
+        val transcriptText = if (fullOutput.contains('\n')) {
+            "$trimmed\n$fullOutput"
+        } else {
+            "$trimmed — $fullOutput"
+        }
+        appendSystemNoticeMessage(targetSid, transcriptText)
+        return SlashDispatchResult(
+            type = resultType,
+            output = fullOutput,
             display = res.str("display"),
             message = res.str("message"),
-            name = res.str("name"),
-            notice = res.str("notice"),
+            name = res.str("name") ?: "/$base",
+            notice = notice,
+            warning = warning,
+            appendedToTranscript = true,
         )
+    }
+
+    private fun appendSystemNoticeMessage(sessionId: String, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        appendMessage(
+            sessionId,
+            ChatMessage(
+                id = "sys-${UUID.randomUUID()}",
+                sessionId = sessionId,
+                role = ChatRole.SYSTEM,
+                content = clean,
+                status = MessageStatus.COMPLETE,
+                createdAtEpochMs = nowMs(),
+            ),
+        )
+    }
+
+    private fun formatJsonSummary(obj: JsonObject): String {
+        val lines = mutableListOf<String>()
+        for ((key, value) in obj) {
+            when (value) {
+                is JsonPrimitive -> {
+                    val text = value.contentOrNull?.trim().orEmpty()
+                    if (text.isNotEmpty()) lines.add("$key: $text")
+                }
+                is JsonArray -> {
+                    if (value.isNotEmpty()) lines.add("$key: ${value.size} item(s)")
+                }
+                is JsonObject -> {
+                    val nested = formatJsonSummary(value)
+                    if (nested.isNotEmpty()) lines.add("$key: ${nested.replace('\n', ' ')}")
+                }
+            }
+        }
+        return lines.joinToString("\n")
     }
 
     private suspend fun dispatchYoloSlashCommand(
@@ -1611,16 +2248,22 @@ class RealHermesClient(
     }
 
     override suspend fun markInboxRead(sessionId: String, read: Boolean): Result<Unit> = runCatching {
-        wsClient.callRpc(
-            method = "inbox.read",
-            params = buildJsonObject {
-                put("profile", currentProfile)
-                put("session_id", sessionId)
-                put("read", read)
-            },
-        )
+        val previous = _inboxItems.value
         _inboxItems.update { list ->
             list.map { if (it.sessionId == sessionId) it.copy(unread = !read) else it }
+        }
+        try {
+            wsClient.callRpc(
+                method = "inbox.read",
+                params = buildJsonObject {
+                    put("profile", currentProfile)
+                    put("session_id", sessionId)
+                    put("read", read)
+                },
+            )
+        } catch (t: Throwable) {
+            _inboxItems.value = previous
+            throw t
         }
     }
 
@@ -1670,28 +2313,38 @@ class RealHermesClient(
     override suspend fun setCronPaused(jobId: String, paused: Boolean): Result<Unit> = runCatching {
         val node = requireNode()
         val secret = credentialVault.getSecret(node.id)
-        val jobProfile = _cronJobs.value.firstOrNull { it.id == jobId }?.profile?.takeIf { it.isNotBlank() }
+        val previous = _cronJobs.value
+        val jobProfile = previous.firstOrNull { it.id == jobId }?.profile?.takeIf { it.isNotBlank() }
             ?: currentProfile
+        _cronJobs.update { list ->
+            list.map { job ->
+                if (job.id == jobId) {
+                    job.copy(
+                        paused = paused,
+                        running = if (paused) false else job.running,
+                    )
+                } else {
+                    job
+                }
+            }
+        }
         val action = if (paused) "pause" else "resume"
         when (val res = restClient.controlCronJob(node, secret, jobId, action, profile = jobProfile)) {
             is RestResult.Success -> {
-                _cronJobs.update { list ->
-                    list.map { job ->
-                        if (job.id == jobId) {
-                            job.copy(
-                                paused = paused,
-                                running = if (paused) false else job.running,
-                            )
-                        } else {
-                            job
-                        }
-                    }
-                }
-                refreshCronJobs().getOrThrow()
+                refreshCronJobs()
             }
-            is RestResult.Unauthorized -> error(res.message)
-            is RestResult.NotFound -> error(res.message)
-            is RestResult.Failure -> error(res.message)
+            is RestResult.Unauthorized -> {
+                _cronJobs.value = previous
+                error(res.message)
+            }
+            is RestResult.NotFound -> {
+                _cronJobs.value = previous
+                error(res.message)
+            }
+            is RestResult.Failure -> {
+                _cronJobs.value = previous
+                error(res.message)
+            }
         }
     }.map { }
 
@@ -1723,26 +2376,44 @@ class RealHermesClient(
     override suspend fun toggleSkill(name: String, enabled: Boolean): Result<Unit> = runCatching {
         val node = requireNode()
         val secret = credentialVault.getSecret(node.id)
+        val previous = _skills.value
+        _skills.update { list -> list.map { if (it.name == name) it.copy(enabled = enabled) else it } }
         when (val res = restClient.toggleSkill(node, secret, name, enabled)) {
-            is RestResult.Success -> {
-                _skills.update { list -> list.map { if (it.name == name) it.copy(enabled = enabled) else it } }
+            is RestResult.Success -> Unit
+            is RestResult.Unauthorized -> {
+                _skills.value = previous
+                error(res.message)
             }
-            is RestResult.Unauthorized -> error(res.message)
-            is RestResult.NotFound -> error(res.message)
-            is RestResult.Failure -> error(res.message)
+            is RestResult.NotFound -> {
+                _skills.value = previous
+                error(res.message)
+            }
+            is RestResult.Failure -> {
+                _skills.value = previous
+                error(res.message)
+            }
         }
     }
 
     override suspend fun lockSkill(name: String, locked: Boolean): Result<Unit> = runCatching {
         val node = requireNode()
         val secret = credentialVault.getSecret(node.id)
+        val previous = _skills.value
+        _skills.update { list -> list.map { if (it.name == name) it.copy(locked = locked) else it } }
         when (val res = restClient.lockSkill(node, secret, name, locked)) {
-            is RestResult.Success -> {
-                _skills.update { list -> list.map { if (it.name == name) it.copy(locked = locked) else it } }
+            is RestResult.Success -> Unit
+            is RestResult.Unauthorized -> {
+                _skills.value = previous
+                error(res.message)
             }
-            is RestResult.Unauthorized -> error(res.message)
-            is RestResult.NotFound -> error(res.message)
-            is RestResult.Failure -> error(res.message)
+            is RestResult.NotFound -> {
+                _skills.value = previous
+                error(res.message)
+            }
+            is RestResult.Failure -> {
+                _skills.value = previous
+                error(res.message)
+            }
         }
     }
 
@@ -1804,13 +2475,28 @@ class RealHermesClient(
     override suspend fun setMcpServerEnabled(name: String, enabled: Boolean): Result<Unit> = runCatching {
         val node = requireNode()
         val secret = credentialVault.getSecret(node.id)
-        when (val res = restClient.setMcpServerEnabled(node, secret, name, enabled)) {
-            is RestResult.Success -> refreshMcpServers()
-            is RestResult.Unauthorized -> error(res.message)
-            is RestResult.NotFound -> error(res.message)
-            is RestResult.Failure -> error(res.message)
+        val previous = _mcpServers.value
+        _mcpServers.update { list ->
+            list.map { if (it.name == name) it.copy(enabled = enabled) else it }
         }
-    }
+        when (val res = restClient.setMcpServerEnabled(node, secret, name, enabled)) {
+            is RestResult.Success -> {
+                scopedScope?.launch { refreshMcpServers() }
+            }
+            is RestResult.Unauthorized -> {
+                _mcpServers.value = previous
+                error(res.message)
+            }
+            is RestResult.NotFound -> {
+                _mcpServers.value = previous
+                error(res.message)
+            }
+            is RestResult.Failure -> {
+                _mcpServers.value = previous
+                error(res.message)
+            }
+        }
+    }.map { }
 
     override suspend fun setMcpToolEnabled(
         serverName: String,
@@ -1819,20 +2505,35 @@ class RealHermesClient(
     ): Result<Unit> = runCatching {
         val node = requireNode()
         val secret = credentialVault.getSecret(node.id)
-        val server = _mcpServers.value.firstOrNull { it.name == serverName }
+        val previous = _mcpServers.value
+        val server = previous.firstOrNull { it.name == serverName }
             ?: error("Unknown MCP server: $serverName")
         val updatedTools = server.tools.map { tool ->
             if (tool.name == toolName) tool.copy(enabled = enabled) else tool
         }
         val include = updatedTools.filter { it.enabled }.map { it.name }
         val exclude = updatedTools.filterNot { it.enabled }.map { it.name }
-        when (val res = restClient.setMcpToolFilters(node, secret, serverName, include, exclude)) {
-            is RestResult.Success -> refreshMcpServers()
-            is RestResult.Unauthorized -> error(res.message)
-            is RestResult.NotFound -> error(res.message)
-            is RestResult.Failure -> error(res.message)
+        _mcpServers.update { list ->
+            list.map { if (it.name == serverName) it.copy(tools = updatedTools) else it }
         }
-    }
+        when (val res = restClient.setMcpToolFilters(node, secret, serverName, include, exclude)) {
+            is RestResult.Success -> {
+                scopedScope?.launch { refreshMcpServers() }
+            }
+            is RestResult.Unauthorized -> {
+                _mcpServers.value = previous
+                error(res.message)
+            }
+            is RestResult.NotFound -> {
+                _mcpServers.value = previous
+                error(res.message)
+            }
+            is RestResult.Failure -> {
+                _mcpServers.value = previous
+                error(res.message)
+            }
+        }
+    }.map { }
 
     override suspend fun testMcpServer(name: String): Result<String> = runCatching {
         val node = requireNode()

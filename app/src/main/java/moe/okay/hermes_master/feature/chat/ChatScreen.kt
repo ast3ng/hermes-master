@@ -179,6 +179,7 @@ fun ChatRoute(
         onSelectSession = chatViewModel::selectSession,
         onCreateSession = { chatViewModel.createSession() },
         onRefreshSessions = chatViewModel::refreshSessions,
+        onRefreshSessionsIfStale = chatViewModel::refreshSessionsIfStale,
         onTogglePinSession = chatViewModel::togglePinSession,
         onDeleteSession = chatViewModel::deleteSession,
         onSelectNode = chatViewModel::selectNode,
@@ -188,6 +189,7 @@ fun ChatRoute(
         onToggleSlashPalette = chatViewModel::toggleSlashPalette,
         onDismissSlashPalette = chatViewModel::dismissSlashPalette,
         onDismissNotice = chatViewModel::dismissNotice,
+        onConsumeComposerPrefill = chatViewModel::consumeComposerPrefill,
         onSendPrompt = chatViewModel::sendOrDispatch,
         onSteerTurn = chatViewModel::steerActiveTurn,
         onStopStreaming = chatViewModel::interruptActiveTurn,
@@ -238,6 +240,8 @@ fun ChatScreen(
     onOpenDiagnostics: () -> Unit,
     modifier: Modifier = Modifier,
     onRefreshSessions: () -> Unit = {},
+    onRefreshSessionsIfStale: () -> Unit = onRefreshSessions,
+    onConsumeComposerPrefill: () -> Unit = {},
     onToggleSessionYolo: (Boolean, String) -> Unit = { _, _ -> },
     onSelectApprovalMode: (ApprovalMode, String) -> Unit = { _, _ -> },
     onAddAttachments: (List<ComposerAttachment>, String) -> Unit = { _, _ -> },
@@ -281,6 +285,12 @@ fun ChatScreen(
             .collect { text -> onComposerChanged(text) }
     }
 
+    LaunchedEffect(uiState.pendingComposerPrefill) {
+        val prefill = uiState.pendingComposerPrefill ?: return@LaunchedEffect
+        composerState.setTextAndPlaceCursorAtEnd(prefill)
+        onConsumeComposerPrefill()
+    }
+
     var showInspectorPane by rememberSaveable { mutableStateOf(isExpanded) }
     var showNodeBottomSheet by rememberSaveable { mutableStateOf(false) }
     var showApprovalPolicySheet by rememberSaveable { mutableStateOf(false) }
@@ -289,7 +299,7 @@ fun ChatScreen(
 
     LaunchedEffect(isCompact, drawerState.currentValue) {
         if (isCompact && drawerState.currentValue == DrawerValue.Open) {
-            onRefreshSessions()
+            onRefreshSessionsIfStale()
         }
     }
 
@@ -1107,7 +1117,6 @@ private fun ChatDetailScaffold(
                         pendingAttachments = uiState.pendingAttachments,
                         isUploadingAttachments = uiState.isUploadingAttachments,
                         isBusy = uiState.isUploadingAttachments ||
-                            uiState.isSendingPrompt ||
                             uiState.isInterrupting ||
                             uiState.isRewinding,
                         editingMessage = uiState.editingMessage,
@@ -1725,6 +1734,18 @@ private fun ChatMessageBubble(
     val isSystem = message.role == ChatRole.SYSTEM
 
     if (isSystem) {
+        val sysContext = LocalContext.current
+        val sysHaptic = LocalHapticFeedback.current
+        var sysCopied by remember { mutableStateOf(false) }
+        val showSysCopy = message.content.contains('\n') || message.content.length > 80
+
+        LaunchedEffect(sysCopied) {
+            if (sysCopied) {
+                delay(1_800L)
+                sysCopied = false
+            }
+        }
+
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = MaterialTheme.shapes.medium,
@@ -1732,19 +1753,51 @@ private fun ChatMessageBubble(
             contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier.padding(
+                    start = 12.dp,
+                    end = if (showSysCopy) 2.dp else 12.dp,
+                    top = if (showSysCopy) 4.dp else 8.dp,
+                    bottom = if (showSysCopy) 4.dp else 8.dp,
+                ),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = if (showSysCopy) Alignment.Top else Alignment.CenterVertically,
             ) {
                 Icon(
                     imageVector = HermesIcons.Steer,
                     contentDescription = null,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier
+                        .padding(top = if (showSysCopy) 10.dp else 0.dp)
+                        .size(16.dp),
                 )
-                Text(
-                    text = message.content,
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                SelectionContainer(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(vertical = if (showSysCopy) 6.dp else 0.dp),
+                ) {
+                    Text(
+                        text = message.content,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                if (showSysCopy) {
+                    IconButton(
+                        onClick = {
+                            val cm = sysContext.getSystemService(ClipboardManager::class.java)
+                            cm?.setPrimaryClip(ClipData.newPlainText("hermes-command-output", message.content))
+                            sysHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            sysCopied = true
+                        },
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (sysCopied) HermesIcons.Check else HermesIcons.Copy,
+                            contentDescription = stringResource(
+                                if (sysCopied) R.string.chat_code_copied else R.string.chat_msg_copy_a11y,
+                            ),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
             }
         }
         return
